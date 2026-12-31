@@ -4,35 +4,40 @@ set -euo pipefail
 cd "$(dirname "$0")"
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-missed=0
+running=0
 
 # mutant NAME OLD NEW: replaces OLD, which must appear exactly once in cut.blood, with NEW.
 mutant() {
   local name=$1 old=$2 new=$3 dir
   dir=$(mktemp -d "$work/XXXXXX")
   cp ./*.blood "$dir"
+  # Several at once, each in its own folder. The result goes to a file.
+  if [ "$running" -ge "$(nproc)" ]; then wait -n || true; running=$((running - 1)); fi
+  try_mutant "$name" "$old" "$new" "$dir" > "$dir/result" 2>&1 &
+  running=$((running + 1))
+}
+
+try_mutant() {
+  local name=$1 old=$2 new=$3 dir=$4
   OLD=$old NEW=$new python3 - "$dir/cut.blood" <<'PY'
 import os, sys
 path = sys.argv[1]
 text = open(path, encoding="utf-8").read()
 old = os.environ["OLD"]
 if text.count(old) != 1:
-    sys.exit(f"expected exactly one match for: {old}")
+    sys.exit(f"INVALID  expected exactly one match for: {old}")
 open(path, "w", encoding="utf-8").write(text.replace(old, os.environ["NEW"]))
 PY
   if ! (cd "$dir" && blood check) > "$dir/log" 2>&1; then
     echo "INVALID  $name (does not compile)"
     cat "$dir/log"
-    missed=1
   elif (cd "$dir" && blood test) > "$dir/log" 2>&1; then
     echo "MISSED   $name"
-    missed=1
   elif grep -qE 'failed=[1-9]' "$dir/log"; then
     echo "caught   $name ($(grep -oE 'failed=[0-9]+' "$dir/log" | tail -1))"
   else
     echo "INVALID  $name (the tests did not run)"
     cat "$dir/log"
-    missed=1
   fi
 }
 
@@ -60,4 +65,9 @@ mutant "the earlier write to a block wins" \
 mutant "protected blocks can be lost" \
   'let kept = unit.required' 'let kept = false'
 
-exit "$missed"
+wait
+cat "$work"/*/result
+planted=$(find "$work" -name result | wc -l)
+caught=$(cat "$work"/*/result | grep -c '^caught' || true)
+echo "$caught of $planted planted mistakes caught"
+[ "$planted" -gt 0 ] && [ "$caught" -eq "$planted" ]

@@ -151,6 +151,13 @@ test "the later write to a block wins" {
     assert cut.uncertain.is_empty()
 }
 
+test "a protected block is on every legal disk" {
+    let log = log_of([write(1, 0, 1, true), .WriteDone { id: 1 }, write(2, 1, 1, false)])?
+    let cut = log.cut(3)
+    assert cut.disk([false]) == [Change { block: 0, content: 10 }]
+    assert cut.disk([true]) == [Change { block: 0, content: 10 }, Change { block: 1, content: 20 }]
+}
+
 test "overlapping writes in progress are uncertain only where they overlap" {
     let log = log_of([write(1, 0, 2, false), write(2, 1, 2, false)])?
     assert log.cut(1).uncertain.is_empty()
@@ -191,7 +198,10 @@ fn op_event(op: Op, id: u64, starting: bool) -> Event {
 
 fn try_every_order(ops: [Op], log: Log, progress: [u64], mut tally: Tally) -> () fails { LogError } {
     tally.checked += 1
-    if log.cut(log.len()) != slow_cut(log, log.len()) { tally.wrong += 1 }
+    let slow = slow_cut(log, log.len())
+    if log.cut(log.len()) != slow { tally.wrong += 1 }
+    // Building every disk is slower, so do it only once everything has finished.
+    if log.len() == 2 * ops.len() && fast_disks(log.cut(log.len())) != slow_disks(slow) { tally.wrong += 1 }
     for i in 0..ops.len() {
         if progress[i] < 2 {
             let longer = log.clone()
