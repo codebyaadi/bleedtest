@@ -13,11 +13,6 @@ on:
 permissions:
   contents: read
 
-defaults:
-  run:
-    shell: bash
-    working-directory: ${{ matrix.package }}
-
 jobs:
   test:
     name: ${{ matrix.package }}
@@ -27,6 +22,10 @@ jobs:
         package: [bleed_core, bleed_nbd]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    defaults:
+      run:
+        shell: bash
+        working-directory: ${{ matrix.package }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
