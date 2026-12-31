@@ -44,6 +44,40 @@ test "reads see the latest writes, and zeros elsewhere" {
     }
 }
 
+test "large and forced writes are recorded block by block" {
+    provide { std.sys.MemFs } {
+        let blocks = std.sys.Fs.open("blocks", std.sys.OpenHow.ReadWriteCreateNew)?
+        defer std.sys.Fs.close_quiet(move blocks)
+        let disk = Disk.new()
+        let out = std.bytes.Bytes.new()
+        let data = block_of(5)
+        for b in block_of(6) { data.push(b) }
+        let _ = disk.handle(blocks, [.Write { cookie: 1, offset: 8192, fua: true, data }], mut out)?
+        let _ = disk.handle(blocks, [write(2, 9, 7)], mut out)?
+        assert disk.take_lines() == "W 1 2 f 0 1\nw 1\nW 2 9 - 2\nw 2\n"
+        out.clear()
+        let _ = disk.handle(blocks, [.Read { cookie: 3, offset: 12288, length: 4096 }], mut out)?
+        let want = std.bytes.Bytes.new()
+        bleed_nbd.reply_data(mut want, 3, block_of(6))
+        assert out.into_vec() == want.into_vec()
+    }
+}
+
+test "a full recording refuses the write instead of losing it" {
+    provide { std.sys.MemFs } {
+        let blocks = std.sys.Fs.open("blocks", std.sys.OpenHow.ReadWriteCreateNew)?
+        defer std.sys.Fs.close_quiet(move blocks)
+        let disk = Disk.new()
+        disk.next_content = MAX_BLOCKS
+        let out = std.bytes.Bytes.new()
+        assert disk.handle(blocks, [write(4, 0, 1)], mut out)? == .Some(Stop.Full)
+        let want = std.bytes.Bytes.new()
+        bleed_nbd.reply_error(mut want, 4, .NoSpace)
+        assert out.into_vec() == want.into_vec()
+        assert disk.take_lines() == ""
+    }
+}
+
 test "a request that can't be recorded stops the recording" {
     provide { std.sys.MemFs } {
         let blocks = std.sys.Fs.open("blocks", std.sys.OpenHow.ReadWriteCreateNew)?

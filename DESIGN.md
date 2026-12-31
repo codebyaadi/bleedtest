@@ -134,6 +134,12 @@ This is the most important part. If it is wrong, every result is worthless.
 
 One thread assigns all event numbers, so the log has a single order.
 
+The recording is a folder with two files. `events.txt` has one event per line, in the plain-text format described at the top of `bleed_core/recording.blood`. `blocks.bin` holds every version of every written block, and a block's content number is its position in that file.
+
+**Requests that arrive together:** the server takes everything that has arrived before it answers any of it, and records all the starts before any finish. A client that sends a write and a flush without waiting for a reply gets no promise about that write.
+
+**Known limit:** a flush can still arrive in the moment between that check and our reply. The log then says the write was protected, although the client hadn't seen it finish. An app that waits for its writes isn't affected, but it means we could miss a possible state. We never invent an impossible one.
+
 ### Rules
 
 For a power cut immediately after event `c`:
@@ -657,6 +663,6 @@ Agent mode does not change these. Phase 1 comes first.
 2. [x] Create the public GitHub repository, and confirm that a VM boots with KVM there
 3. [x] Write `bleed_core`: the event types and the four rules in section 6, with the slow comparison version
 4. [x] Write `bleed_nbd`: handshake, read, write, flush and disconnect
-5. [ ] Boot a VM with the Blood disk attached (on GitHub, like all VM steps)
+5. [x] Boot a VM with the Blood disk attached (on GitHub, like all VM steps)
 6. [ ] Reproduce the Valkey bug by following the issue's own steps *without* Bleedtest, to have a trusted reference
 7. [ ] Reproduce it with Bleedtest

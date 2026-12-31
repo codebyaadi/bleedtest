@@ -50,9 +50,10 @@ wait "$server"
 "$host" image big all all rebuilt.img
 cmp source.img rebuilt.img || fail "the rebuilt disk differs"
 
-echo "== an unsuitable client is turned away"
-serve strict
-if nbdinfo --size "$uri" 2>/dev/null; then echo "nbdinfo connected"; fi
-wait "$server" || true
+echo "== a second NBD client, from a different project, reads the disk's size"
+serve info
+[ "$(nbdinfo --size "$uri")" = "$size" ] || fail "nbdinfo got the wrong size"
+# It only looked, so nothing was recorded and the server says so.
+if wait "$server"; then fail "the server took a look for a recording"; fi
 
 echo "PASS: disk tools"

@@ -39,5 +39,4 @@ jobs:
         if: matrix.package != 'bleed_host'
         run: time blood test ${{ matrix.package }} -k random --seeds 0:1000
       - name: Plant mistakes that the tests must catch
-        if: matrix.package != 'bleed_host'
         run: time bash ${{ matrix.package }}/mutants.sh

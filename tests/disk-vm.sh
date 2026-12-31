@@ -98,15 +98,21 @@ files_match final.img || fail "the rebuilt disk has wrong files"
 e2fsck -fn flushed.img > fsck.txt 2>&1 || { cat fsck.txt; fail "the disk is damaged after losing optional blocks"; }
 files_match flushed.img || fail "files are wrong after losing optional blocks"
 
-echo "== cut the power at the last $files flushes, losing everything optional"
-# ext4 promises to recover from any of these by replaying its journal.
+echo "== cut the power around the last $files flushes, losing everything optional"
+# ext4 promises to recover from any of these by replaying its journal. Just before a flush finishes,
+# everything since the previous flush can be lost. Just after, those writes must be there.
 checked=0
+lost=0
 for line in $(grep -n '^f ' recording/events.txt | tail -"$files" | cut -d: -f1); do
-  "$host" image recording $((line - 1)) none cut.img > /dev/null
-  status=0
-  e2fsck -fp cut.img > fsck.txt 2>&1 || status=$?
-  [ "$status" -le 1 ] || { cat fsck.txt; fail "ext4 didn't recover after event $((line - 1)) (e2fsck $status)"; }
-  checked=$((checked + 1))
+  for event in $((line - 2)) $((line - 1)); do
+    optional=$("$host" image recording "$event" none cut.img | grep -oE '[0-9]+ optional' | cut -d' ' -f1)
+    lost=$((lost + optional))
+    status=0
+    e2fsck -fp cut.img > fsck.txt 2>&1 || status=$?
+    [ "$status" -le 1 ] || { cat fsck.txt; fail "ext4 didn't recover after event $event (e2fsck $status)"; }
+    checked=$((checked + 1))
+  done
 done
-echo "ext4 recovered from $checked of $checked power cuts"
+echo "ext4 recovered from $checked power cuts, which lost $lost blocks in total"
+[ "$lost" -gt 0 ] || fail "no power cut lost anything, so this proved nothing"
 echo "PASS: disk in a VM"
