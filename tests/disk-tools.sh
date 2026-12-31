@@ -20,7 +20,8 @@ serve() {
 
 echo "== writes, a flush, a forced write and reads"
 serve small
-qemu-io -f raw "$uri" \
+# Without `writeback`, qemu-io forces every write.
+qemu-io -t writeback -f raw "$uri" \
   -c 'write -P 0xaa 0 16k' -c 'flush' -c 'write -f -P 0xbb 4k 4k' \
   -c 'read -P 0xaa 0 4k' -c 'read -P 0xbb 4k 4k' -c 'read -P 0xaa 8k 8k' -c 'read -P 0 1M 64k' | tee io.txt
 wait "$server"

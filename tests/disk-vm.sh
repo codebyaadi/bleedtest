@@ -14,7 +14,8 @@ echo "== build the VM's system"
 mkdir -p root/{bin,dev,proc,sys,mnt,tmp,etc}
 cp "$(command -v busybox)" root/bin/busybox
 mke2fs=$(command -v mke2fs || echo /sbin/mke2fs)
-cp "$mke2fs" root/bin/mke2fs
+# BusyBox has its own, smaller `mke2fs`, so this one needs another name.
+cp "$mke2fs" root/bin/make-ext4
 ldd "$mke2fs" | grep -oE '/[^ ]+' | while read -r lib; do cp --parents -L "$lib" root; done
 cp /etc/mke2fs.conf root/etc/
 cat > root/init <<GUEST
@@ -32,7 +33,7 @@ echo
 echo "CACHE \$(cat /sys/block/vda/queue/write_cache)"
 echo "BLOCK \$(cat /sys/block/vda/queue/logical_block_size)"
 echo "DISCARD \$(cat /sys/block/vda/queue/discard_max_bytes)"
-mke2fs -q -t ext4 /dev/vda || die mkfs
+make-ext4 -q -t ext4 /dev/vda || die mkfs
 mount -t ext4 /dev/vda /mnt || die mount
 for i in \$(seq $files); do
   before=\$(flushes)
