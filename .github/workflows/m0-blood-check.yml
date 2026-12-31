@@ -1,0 +1,91 @@
+# Milestone M0 (see DESIGN.md): does Blood build, test and run on GitHub's Linux machines?
+name: M0 Blood check
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - .github/workflows/m0-blood-check.yml
+      - m0/hello/**
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  BLOOD_VERSION: 0.0.29
+  # From the release's SHA256SUMS.txt. Change it together with the version.
+  BLOOD_SHA256: 9b79537d6096747979ea1d63d92a14aacd4a041ab8e1b4c6e8e74329ab421083
+
+jobs:
+  blood:
+    name: Build, test and run
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Blood
+        run: |
+          file="blood-$BLOOD_VERSION-linux-x86_64.tar.gz"
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 -o "$file" \
+            "https://github.com/anomalyco/blood/releases/download/v$BLOOD_VERSION/$file"
+          echo "$BLOOD_SHA256  $file" | sha256sum --check
+          mkdir blood
+          tar -xzf "$file" -C blood
+          bin=$(find blood -type f -name blood -perm -u+x -print -quit)
+          if [ -z "$bin" ]; then
+            echo "::error::The archive has no blood program."
+            exit 1
+          fi
+          dirname "$(realpath "$bin")" >> "$GITHUB_PATH"
+
+      - name: Show versions
+        run: |
+          blood --version
+          clang --version | head -1
+
+      - name: Run the tests
+        working-directory: m0/hello
+        run: blood test
+
+      - name: Build and run the program
+        working-directory: m0/hello
+        run: |
+          blood build hello.main -o "$RUNNER_TEMP/hello"
+          output=$("$RUNNER_TEMP/hello")
+          echo "$output"
+          [ "$output" = "hello, bleedtest" ]
+
+      # A test that can't fail proves nothing, so break the program on purpose.
+      - name: Check that a broken program fails its test
+        run: |
+          cp -r m0/hello "$RUNNER_TEMP/broken"
+          cd "$RUNNER_TEMP/broken"
+          sed -i 's/"hello, /"goodbye, /' main.blood
+          grep -q goodbye main.blood
+          blood check
+          if blood test; then
+            echo "::error::The test passed on a broken program."
+            exit 1
+          fi
+          echo "The test failed, as it should."
+
+      # The design relies on Blood enforcing `caps`.
+      - name: Check that Blood blocks access that isn't allowed
+        run: |
+          cp -r m0/hello "$RUNNER_TEMP/no-caps"
+          cd "$RUNNER_TEMP/no-caps"
+          sed -i 's/caps: \[.Stdio\]/caps: []/' package.blood
+          grep -q 'caps: \[\]' package.blood
+          if blood check; then
+            echo "::error::Blood allowed access that the package doesn't have."
+            exit 1
+          fi
+          echo "Blood refused, as it should."

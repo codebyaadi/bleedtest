@@ -1,0 +1,7 @@
+/// Milestone M0: the smallest program that shows Blood works. Not part of Bleedtest itself.
+Package {
+    name: "hello"
+    entry: "hello.main"
+    toolchain: "0.0.29"
+    caps: [.Stdio]
+}

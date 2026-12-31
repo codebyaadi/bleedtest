@@ -344,7 +344,7 @@ The important logic has **no access to the outside world**. The compiler enforce
 
 Keep as much logic as possible in the pure packages. Those tests give fast feedback on the development PC, while each VM test needs a push and a wait.
 
-**What GitHub provides.** For public repositories, standard runners are [free and unlimited](https://docs.github.com/en/actions/reference/runners/github-hosted-runners), and the Linux x64 machines have 4 CPU cores, 16 GB of memory and 14 GB of storage.
+**What GitHub provides.** The repository is public, so its [standard runners](https://docs.github.com/en/actions/reference/runners/github-hosted-runners) are free and unlimited. The Linux x64 machines have 4 CPU cores, 16 GB of memory and 14 GB of storage. Never use larger runners, which are always billed.
 
 **Main caveat.** GitHub says VMs inside its runners are [technically possible but not officially supported](https://docs.github.com/en/actions/concepts/runners/github-hosted-runners), with no guarantees about stability or performance. GitHub has published [steps for enabling KVM access](https://github.blog/changelog/2024-04-02-github-actions-hardware-accelerated-android-virtualization-now-available/) on Linux runners. M0 checks that they work for us.
 
@@ -358,7 +358,7 @@ Keep as much logic as possible in the pure packages. Those tests give fast feedb
 - Don't rely on timing for a pass or fail, because runner speed varies.
 - Store no secrets in jobs that run untrusted code.
 
-**Privacy: a public repository has public logs.** Don't look for *new* bugs in other projects there, because the results would be visible before the maintainers are told. Use a private repository, which has limited included usage, or a private machine. See section 16.
+**Privacy: a public repository has public logs.** Don't look for *new* bugs in other projects here, because the results would be visible before the maintainers are told. Use a private repository, which has limited included usage, or a private machine. See section 16.
 
 **Backup: QEMU on Windows.** QEMU has a Windows version that can use Windows' own hypervisor. It could connect to the disk server over a local network port, with no WSL2. This is untested, and it needs enough free memory on the PC. Try it if GitHub's runners don't work, or when agent mode needs a local VM.
 
