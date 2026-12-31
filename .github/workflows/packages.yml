@@ -1,12 +1,13 @@
-# Tests the power-cut rules. Needs no virtual machine.
-name: bleed_core
+# Tests the packages that need no virtual machine.
+name: Packages
 
 on:
   workflow_dispatch:
   push:
     paths:
-      - bleed_core/**
-      - .github/workflows/bleed-core.yml
+      - bleed_*/**
+      - tools/**
+      - .github/workflows/packages.yml
       - .github/actions/install-blood/**
 
 permissions:
@@ -15,11 +16,15 @@ permissions:
 defaults:
   run:
     shell: bash
-    working-directory: bleed_core
+    working-directory: ${{ matrix.package }}
 
 jobs:
   test:
-    name: Test the power-cut rules
+    name: ${{ matrix.package }}
+    strategy:
+      fail-fast: false
+      matrix:
+        package: [bleed_core, bleed_nbd]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -31,7 +36,7 @@ jobs:
         run: blood check
       - name: Test
         run: time blood test --slowest 5
-      - name: Try 1,000 random logs
-        run: time blood test -k "random logs" --seeds 0:1000
+      - name: Try 1,000 random inputs
+        run: time blood test -k random --seeds 0:1000
       - name: Plant mistakes that the tests must catch
         run: time bash mutants.sh

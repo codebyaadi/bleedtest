@@ -1,0 +1,287 @@
+namespace bleed_nbd
+
+// Expected bytes are written out as hex from the protocol document, not built with the constants in
+// session.blood, so a wrong constant can't hide.
+
+const DISK: u64 = 1048576
+
+fn bytes_of(hex: str) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    let clean = ""
+    for c in hex.chars() { if c != ' ' { clean.push_char(c) } }
+    let _ = b.push_hex_decoded(clean) ?? 0
+    b.into_vec()
+}
+
+fn start() -> Session {
+    let out = std.bytes.Bytes.new()
+    Session.new(Export { name: "disk", size: DISK }, mut out)
+}
+
+/// A session past the handshake.
+fn ready() -> Session {
+    let s = start()
+    let out = std.bytes.Bytes.new()
+    let _ = s.receive(bytes_of("00000003"), mut out)
+    let _ = s.receive(go("disk", [3]), mut out)
+    s
+}
+
+fn option(kind: u32, body: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_str("IHAVEOPT")
+    b.push_u32_be(kind)
+    b.push_u32_be(body.len().to_u32())
+    b.push_bytes(body)
+    b.into_vec()
+}
+
+fn go(name: str, infos: [u16]) -> Vec<u8> { option(7, choice(name, infos)) }
+
+fn choice(name: str, infos: [u16]) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_be(name.len().to_u32())
+    b.push_str(name)
+    b.push_u16_be(infos.len().to_u16())
+    for info in infos { b.push_u16_be(info) }
+    b.into_vec()
+}
+
+@derive(Copy) struct Ask { flags: u16 = 0, command: u16, cookie: u64 = 7, offset: u64 = 0, length: u64 = 0, sent: u64 = 0 }
+
+/// A request followed by `sent` bytes of data.
+fn ask(a: Ask) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_be(0x25609513)
+    b.push_u16_be(a.flags)
+    b.push_u16_be(a.command)
+    b.push_u64_be(a.cookie)
+    b.push_u64_be(a.offset)
+    b.push_u32_be(a.length.to_u32())
+    b.resize(28 + a.sent, 0xab)
+    b.into_vec()
+}
+
+struct Heard { incoming: Vec<Incoming>, out: Vec<u8> }
+
+fn hear(mut s: Session, bytes: [u8]) -> Heard {
+    let out = std.bytes.Bytes.new()
+    let incoming = s.receive(bytes, mut out)
+    Heard { incoming, out: out.into_vec() }
+}
+
+test "the greeting matches the protocol" {
+    let out = std.bytes.Bytes.new()
+    let _ = Session.new(Export { name: "disk", size: DISK }, mut out)
+    assert out.into_vec() == bytes_of("4e42444d41474943 49484156454f5054 0003")
+}
+
+test "choosing the disk sends its size, flags and block size" {
+    let s = start()
+    assert hear(mut s, bytes_of("00000003")).out.is_empty()
+    let heard = hear(mut s, go("disk", [3]))
+    assert heard.incoming.is_empty()
+    assert heard.out == bytes_of("
+        0003e889045565a9 00000007 00000003 0000000c 0000 0000000000100000 000d
+        0003e889045565a9 00000007 00000003 0000000e 0003 00001000 00001000 02000000
+        0003e889045565a9 00000007 00000001 00000000".replace("\n", ""))
+    // Requests are accepted from here on.
+    assert hear(mut s, ask(.{ command: 3 })).incoming == [Incoming.Flush { cookie: 7 }]
+}
+
+test "asking for details does not start the disk" {
+    let s = start()
+    let _ = hear(mut s, bytes_of("00000003"))
+    let _ = hear(mut s, option(6, choice("", [3])))
+    assert hear(mut s, ask(.{ command: 3 })).incoming == [Incoming.End { why: .BadMagic }]
+}
+
+test "a client that ignores block size can't use the disk" {
+    let s = start()
+    let _ = hear(mut s, bytes_of("00000003"))
+    let heard = hear(mut s, go("disk", [0]))
+    assert ends_with(heard.out, "0003e889045565a9 00000007 80000008 00000000")
+    assert hear(mut s, option(1, [])).incoming == [Incoming.End { why: .NoBlockSize }]
+}
+
+fn ends_with(bytes: [u8], hex: str) -> bool {
+    let want = bytes_of(hex)
+    bytes.len() >= want.len() && same_bytes(bytes[bytes.len() - want.len()..], want)
+}
+
+test "other options get the right answer and the handshake goes on" {
+    let s = start()
+    let _ = hear(mut s, bytes_of("00000003"))
+    // Structured replies: not supported.
+    assert hear(mut s, option(8, [])).out == bytes_of("0003e889045565a9 00000008 80000001 00000000")
+    // List the disks.
+    assert hear(mut s, option(3, [])).out == bytes_of("
+        0003e889045565a9 00000003 00000002 00000008 00000004 6469736b
+        0003e889045565a9 00000003 00000001 00000000".replace("\n", ""))
+    assert hear(mut s, option(3, [1])).out == bytes_of("0003e889045565a9 00000003 80000003 00000000")
+    // No such disk.
+    assert hear(mut s, go("disc", [3])).out == bytes_of("0003e889045565a9 00000007 80000006 00000000")
+    // The name is longer than the message.
+    assert hear(mut s, option(7, bytes_of("000000ff 0000"))).out == bytes_of("0003e889045565a9 00000007 80000003 00000000")
+    // One byte too many.
+    assert hear(mut s, option(7, bytes_of("00000000 0000 00"))).out == bytes_of("0003e889045565a9 00000007 80000003 00000000")
+    let heard = hear(mut s, option(2, []))
+    assert heard.out == bytes_of("0003e889045565a9 00000002 00000001 00000000")
+    assert heard.incoming == [Incoming.End { why: .Aborted }]
+}
+
+test "reads, writes and flushes are understood" {
+    let s = ready()
+    assert hear(mut s, ask(.{ command: 0, offset: 8192, length: 4096 })).incoming
+        == [Incoming.Read { cookie: 7, offset: 8192, length: 4096 }]
+    let data: Vec<u8> = []
+    for _ in 0..4096u64 { data.push(0xab) }
+    assert hear(mut s, ask(.{ command: 1, offset: 4096, length: 4096, sent: 4096 })).incoming
+        == [Incoming.Write { cookie: 7, offset: 4096, fua: false, data: data.clone() }]
+    assert hear(mut s, ask(.{ flags: 1, command: 1, length: 4096, sent: 4096 })).incoming
+        == [Incoming.Write { cookie: 7, offset: 0, fua: true, data }]
+    // The protocol allows the forced flag on every command.
+    assert hear(mut s, ask(.{ flags: 1, command: 3 })).incoming == [Incoming.Flush { cookie: 7 }]
+    assert hear(mut s, ask(.{ command: 2 })).incoming == [Incoming.End { why: .Disconnected }]
+    assert hear(mut s, ask(.{ command: 3 })).incoming.is_empty()
+}
+
+fn refused(a: Ask) -> Option<Error> {
+    let s = ready()
+    let heard = hear(mut s, ask(a))
+    if heard.incoming.len() != 1 { return .None }
+    // The session must still work afterwards.
+    if hear(mut s, ask(.{ command: 3 })).incoming != [Incoming.Flush { cookie: 7 }] { return .None }
+    if heard.incoming[0] is .Refused { error, .. } {
+        let want = std.bytes.Bytes.new()
+        want.push_u32_be(0x67446698)
+        want.push_u32_be(error.code())
+        want.push_u64_be(a.cookie)
+        if heard.out == want.into_vec() { return .Some(error) }
+    }
+    Option.None
+}
+
+test "requests the disk can't do are refused, and the session goes on" {
+    // Past the end, including an offset that would overflow.
+    assert refused(.{ command: 1, offset: DISK, length: 4096, sent: 4096 }) == .Some(Error.NoSpace)
+    assert refused(.{ command: 1, offset: DISK - 4096, length: 8192, sent: 8192 }) == .Some(Error.NoSpace)
+    assert refused(.{ command: 0, offset: DISK, length: 4096 }) == .Some(Error.Invalid)
+    assert refused(.{ command: 0, offset: std.u64.MAX - 4095, length: 4096 }) == .Some(Error.Invalid)
+    // Not whole blocks.
+    assert refused(.{ command: 1, offset: 512, length: 4096, sent: 4096 }) == .Some(Error.Invalid)
+    assert refused(.{ command: 1, length: 512, sent: 512 }) == .Some(Error.Invalid)
+    assert refused(.{ command: 0, length: 0 }) == .Some(Error.Invalid)
+    // Discard, write-zeroes and an unknown command.
+    assert refused(.{ command: 4, length: 4096 }) == .Some(Error.Invalid)
+    assert refused(.{ command: 6, length: 4096 }) == .Some(Error.Invalid)
+    assert refused(.{ command: 99 }) == .Some(Error.Invalid)
+    // An unknown flag, and a flush of only part of the disk.
+    assert refused(.{ flags: 2, command: 1, length: 4096, sent: 4096 }) == .Some(Error.Invalid)
+    assert refused(.{ command: 3, length: 4096 }) == .Some(Error.Invalid)
+    assert refused(.{ command: 3, offset: 4096 }) == .Some(Error.Invalid)
+    assert Error.Io.code() == 5 && Error.Invalid.code() == 22 && Error.NoSpace.code() == 28
+}
+
+test "the last block of the disk works" {
+    let s = ready()
+    assert hear(mut s, ask(.{ command: 0, offset: DISK - 4096, length: 4096 })).incoming
+        == [Incoming.Read { cookie: 7, offset: DISK - 4096, length: 4096 }]
+}
+
+test "false lengths and wrong bytes end the session at once" {
+    let s = ready()
+    assert hear(mut s, ask(.{ command: 1, length: 33554433 })).incoming == [Incoming.End { why: .WriteTooLong }]
+    assert s.waiting() == 0
+    let s = ready()
+    assert hear(mut s, bytes_of("deadbeef")).incoming == [Incoming.End { why: .BadMagic }]
+    let s = start()
+    assert hear(mut s, bytes_of("00000004")).incoming == [Incoming.End { why: .UnknownClientFlags }]
+    let s = start()
+    assert hear(mut s, bytes_of("00000003 49484156454f5054 00000007 ffffffff")).incoming
+        == [Incoming.End { why: .OptionTooLong }]
+}
+
+test "a request before a broken one is not lost" {
+    let s = ready()
+    let bytes = ask(.{ command: 3 })
+    for b in bytes_of("deadbeef") { bytes.push(b) }
+    assert hear(mut s, bytes).incoming == [Incoming.Flush { cookie: 7 }, Incoming.End { why: .BadMagic }]
+}
+
+test "replies match the protocol" {
+    let out = std.bytes.Bytes.new()
+    reply_done(mut out, 1)
+    reply_data(mut out, 2, [0xaa, 0xbb])
+    reply_error(mut out, 3, .Io)
+    assert out.into_vec() == bytes_of("
+        67446698 00000000 0000000000000001
+        67446698 00000000 0000000000000002 aabb
+        67446698 00000005 0000000000000003".replace("\n", ""))
+}
+
+/// What a client might send: sensible messages, sometimes damaged.
+fn random_stream(mut t: std.Tape) -> Vec<u8> {
+    let stream: Vec<u8> = bytes_of("00000003")
+    for _ in 0..t.pick(3) {
+        let kinds: Vec<u32> = [3, 6, 8, 99]
+        for b in option(kinds[t.pick(4)], choice("disk", [3])) { stream.push(b) }
+    }
+    if t.pick(8) != 7 { for b in go("", [0, 3]) { stream.push(b) } }
+    for _ in 0..t.pick(6) {
+        let command = t.pick(6).to_u16()
+        let length = [0u64, 4096, 512, 8192][t.pick(4)]
+        let sent: u64 = 0
+        if command == 1 { sent = length }
+        let a = Ask {
+            flags: t.pick(3).to_u16(), command, cookie: t.pick(100),
+            offset: t.pick(258) * 4096, length, sent,
+        }
+        for b in ask(a) { stream.push(b) }
+    }
+    // Damage a few bytes, or cut the end off.
+    if t.pick(2) == 1 {
+        for _ in 0..t.pick(4) {
+            let at = t.pick(stream.len())
+            stream[at] = t.pick(256).to_u8()
+        }
+    }
+    if t.pick(4) == 3 { stream.truncate(t.pick(stream.len() + 1)) }
+    stream
+}
+
+test "random messages mean the same however they are split" (seed: u64, mut t: std.Tape) {
+    let stream = random_stream(mut t)
+    let whole = start()
+    let expected = hear(mut whole, stream)
+
+    let pieces = start()
+    let incoming: Vec<Incoming> = []
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at < stream.len() {
+        let most = [1u64, 7, 40, 5000][t.pick(4)]
+        let to = std.num.min(stream.len(), at + 1 + t.pick(most))
+        for item in move pieces.receive(stream[at..to], mut out) { incoming.push(move item) }
+        at = to
+    }
+    assert incoming == expected.incoming
+    assert out.into_vec() == expected.out
+    assert pieces.waiting() == whole.waiting()
+}
+
+test "random bytes never crash the session" (seed: u64, mut t: std.Tape) {
+    let s = start()
+    if t.pick(2) == 1 { s = ready() }
+    let ends: u64 = 0
+    for _ in 0..t.pick(5) {
+        let junk: Vec<u8> = []
+        // Real magic numbers get the junk past the first check.
+        if t.pick(2) == 1 { junk = bytes_of("25609513") }
+        if t.pick(4) == 3 { junk = bytes_of("00000003 49484156454f5054") }
+        for _ in 0..t.pick(60) { junk.push(t.pick(256).to_u8()) }
+        for item in hear(mut s, junk).incoming { if item is .End { .. } { ends += 1 } }
+    }
+    assert ends <= 1
+    assert s.waiting() <= 300
+}

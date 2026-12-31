@@ -1,0 +1,297 @@
+namespace bleed_nbd
+
+/// The disk only accepts whole blocks of this size, and says so in the handshake.
+pub const BLOCK_SIZE: u64 = 4096
+/// The largest read or write. The protocol tells servers to accept at least this much.
+pub const MAX_PAYLOAD: u64 = 33554432
+/// Far more than any real option needs. A longer one ends the session.
+priv const MAX_OPTION: u64 = 65536
+
+priv const NBD_MAGIC: u64 = 0x4e42444d41474943
+priv const OPTION_MAGIC: u64 = 0x49484156454f5054
+priv const OPTION_REPLY_MAGIC: u64 = 0x3e889045565a9
+priv const REQUEST_MAGIC: u32 = 0x25609513
+priv const REPLY_MAGIC: u32 = 0x67446698
+
+/// Fixed newstyle (1) and no zeroes (2). Clients may set the same two.
+priv const HANDSHAKE_FLAGS: u16 = 3
+/// Has flags (1), flush (4) and forced writes, known as FUA (8). Leaving out discard and
+/// write-zeroes means that the guest shouldn't send them.
+priv const DISK_FLAGS: u16 = 13
+
+priv const OPT_ABORT: u32 = 2
+priv const OPT_LIST: u32 = 3
+priv const OPT_EXPORT_NAME: u32 = 1
+priv const OPT_INFO: u32 = 6
+priv const OPT_GO: u32 = 7
+
+priv const REP_ACK: u32 = 1
+priv const REP_SERVER: u32 = 2
+priv const REP_INFO: u32 = 3
+priv const REP_ERR_UNSUPPORTED: u32 = 0x80000001
+priv const REP_ERR_INVALID: u32 = 0x80000003
+priv const REP_ERR_UNKNOWN: u32 = 0x80000006
+priv const REP_ERR_BLOCK_SIZE_REQUIRED: u32 = 0x80000008
+
+priv const INFO_EXPORT: u16 = 0
+priv const INFO_BLOCK_SIZE: u16 = 3
+
+priv const CMD_READ: u16 = 0
+priv const CMD_WRITE: u16 = 1
+priv const CMD_DISCONNECT: u16 = 2
+priv const CMD_FLUSH: u16 = 3
+
+/// The one disk this server offers.
+pub struct Export { name: str, size: u64 }
+
+/// What the client asked for. Answer `Read`, `Write` and `Flush` with a `reply_` function.
+@derive(Eq, Show) pub enum Incoming {
+    Read { cookie: u64, offset: u64, length: u64 },
+    /// `fua` asks for the data to be permanent before the reply.
+    Write { cookie: u64, offset: u64, fua: bool, data: Vec<u8> },
+    Flush { cookie: u64 },
+    /// A request this disk doesn't allow. The error reply is already in `out`.
+    Refused { cookie: u64, command: u16, error: Error },
+    /// Close the connection. Nothing comes after this.
+    End { why: End },
+}
+
+@derive(Copy, Eq, Show) pub enum End {
+    Disconnected,
+    /// The client gave up during the handshake.
+    Aborted,
+    /// The bytes aren't NBD, so nothing after them can be trusted.
+    BadMagic,
+    UnknownClientFlags,
+    OptionTooLong,
+    WriteTooLong,
+    /// The client used the old way to pick a disk, which can't agree on a block size.
+    NoBlockSize,
+}
+
+@derive(Copy, Eq, Show) pub enum Error { Io, Invalid, NoSpace }
+
+pub fn Error.code(e: Error) -> u32 {
+    match e { .Io => 5, .Invalid => 22, .NoSpace => 28 }
+}
+
+@derive(Copy, Eq) priv enum Phase { ClientFlags, Options, Requests, Ended }
+
+/// One client's connection. It keeps only bytes that don't make a whole message yet.
+pub struct Session { priv export: Export, priv phase: Phase, priv input: std.bytes.Bytes }
+
+/// Starts a session and writes the server's greeting to `out`.
+pub fn Session.new(move export: Export, mut out: std.bytes.Bytes) -> Session
+    requires export.size % BLOCK_SIZE == 0
+{
+    out.push_u64_be(NBD_MAGIC)
+    out.push_u64_be(OPTION_MAGIC)
+    out.push_u16_be(HANDSHAKE_FLAGS)
+    Session { export: move export, phase: .ClientFlags, input: std.bytes.Bytes.new() }
+}
+
+/// Takes the next bytes from the client, split in any way. Writes handshake and error replies to
+/// `out`.
+pub fn Session.receive(mut s: Session, bytes: [u8], mut out: std.bytes.Bytes) -> Vec<Incoming> {
+    let incoming: Vec<Incoming> = []
+    if s.phase == .Ended { return incoming }
+    s.input.push_bytes(bytes)
+    let used: u64 = 0
+    while s.phase != .Ended {
+        let step = next_step(s.export, s.phase, s.input.view_range(used, s.input.len()), mut out)
+        match move step {
+            .None => { break }
+            .Some(done) => {
+                let Step { used: count, next, item } = move done
+                used += count
+                s.phase = next
+                if move item is .Some(request) { incoming.push(move request) }
+            }
+        }
+    }
+    if s.phase == .Ended { s.input.clear() } else { s.input.consume(used) }
+    incoming
+}
+
+/// How many bytes are waiting for the rest of their message.
+pub fn Session.waiting(s: Session) -> u64 { s.input.len() }
+
+/// The result of one whole message.
+priv struct Step { used: u64, next: Phase, item: Option<Incoming> }
+
+priv fn ended(why: End) -> Option<Step> {
+    Option.Some(Step { used: 0, next: .Ended, item: .Some(Incoming.End { why }) })
+}
+
+/// Handles the first message in `data`, or returns `.None` if it isn't all there yet.
+priv fn next_step(export: Export, phase: Phase, data: [u8], mut out: std.bytes.Bytes) -> Option<Step> {
+    match phase {
+        .ClientFlags => client_flags(data),
+        .Options => client_option(export, data, mut out),
+        .Requests => client_request(export, data, mut out),
+        .Ended => Option.None,
+    }
+}
+
+priv fn client_flags(data: [u8]) -> Option<Step> {
+    let r = std.bytes.Reader.new(data)
+    let .Some(flags) = r.u32_be() else { return .None }
+    if flags > HANDSHAKE_FLAGS.to_u32() { return ended(.UnknownClientFlags) }
+    Option.Some(Step { used: r.pos(), next: .Options, item: .None })
+}
+
+priv fn client_option(export: Export, data: [u8], mut out: std.bytes.Bytes) -> Option<Step> {
+    let r = std.bytes.Reader.new(data)
+    let .Some(magic) = r.u64_be() else { return .None }
+    if magic != OPTION_MAGIC { return ended(.BadMagic) }
+    let .Some(option) = r.u32_be() else { return .None }
+    let .Some(length) = r.u32_be() else { return .None }
+    if length.to_u64() > MAX_OPTION { return ended(.OptionTooLong) }
+    let .Some(body) = r.take(length.to_u64()) else { return .None }
+
+    let next = Phase.Options
+    if option == OPT_EXPORT_NAME { return ended(.NoBlockSize) }
+    if option == OPT_ABORT {
+        option_reply(mut out, option, REP_ACK, 0)
+        return ended(.Aborted)
+    }
+    if option == OPT_LIST {
+        if body.len() > 0 {
+            option_reply(mut out, option, REP_ERR_INVALID, 0)
+        } else {
+            option_reply(mut out, option, REP_SERVER, 4 + export.name.len())
+            out.push_u32_be(export.name.len().to_u32())
+            out.push_str(export.name)
+            option_reply(mut out, option, REP_ACK, 0)
+        }
+    } else if option == OPT_INFO || option == OPT_GO {
+        if choose_export(export, option, body, mut out) && option == OPT_GO { next = .Requests }
+    } else {
+        option_reply(mut out, option, REP_ERR_UNSUPPORTED, 0)
+    }
+    Option.Some(Step { used: r.pos(), next, item: .None })
+}
+
+/// Answers `INFO` and `GO`. Returns whether the client may use the disk.
+priv fn choose_export(export: Export, option: u32, body: [u8], mut out: std.bytes.Bytes) -> bool {
+    let .Some(wanted) = parse_choice(body) else {
+        option_reply(mut out, option, REP_ERR_INVALID, 0)
+        return false
+    }
+    // An empty name means the default disk, and there is only one.
+    if wanted.name.len() > 0 && !same_bytes(wanted.name, export.name) {
+        option_reply(mut out, option, REP_ERR_UNKNOWN, 0)
+        return false
+    }
+    option_reply(mut out, option, REP_INFO, 12)
+    out.push_u16_be(INFO_EXPORT)
+    out.push_u64_be(export.size)
+    out.push_u16_be(DISK_FLAGS)
+    option_reply(mut out, option, REP_INFO, 14)
+    out.push_u16_be(INFO_BLOCK_SIZE)
+    out.push_u32_be(BLOCK_SIZE.to_u32())
+    out.push_u32_be(BLOCK_SIZE.to_u32())
+    out.push_u32_be(MAX_PAYLOAD.to_u32())
+    // A client that didn't ask might ignore the block size, and then send writes we can't record.
+    if !wanted.asked_block_size {
+        option_reply(mut out, option, REP_ERR_BLOCK_SIZE_REQUIRED, 0)
+        return false
+    }
+    option_reply(mut out, option, REP_ACK, 0)
+    true
+}
+
+priv struct Choice { name: Vec<u8>, asked_block_size: bool }
+
+/// Reads a name and a list of wanted details. `.None` if the lengths don't add up.
+priv fn parse_choice(body: [u8]) -> Option<Choice> {
+    let r = std.bytes.Reader.new(body)
+    let .Some(length) = r.u32_be() else { return .None }
+    let .Some(name) = r.take(length.to_u64()) else { return .None }
+    let .Some(count) = r.u16_be() else { return .None }
+    let asked_block_size = false
+    for _ in 0..count.to_u64() {
+        let .Some(info) = r.u16_be() else { return .None }
+        if info == INFO_BLOCK_SIZE { asked_block_size = true }
+    }
+    if r.remaining() > 0 { return .None }
+    Option.Some(Choice { name: name.to_vec(), asked_block_size })
+}
+
+priv fn same_bytes(a: [u8], b: [u8]) -> bool {
+    a.len() == b.len() && std.bytes.common_prefix_len(a, b) == a.len()
+}
+
+priv fn option_reply(mut out: std.bytes.Bytes, option: u32, kind: u32, length: u64) {
+    out.push_u64_be(OPTION_REPLY_MAGIC)
+    out.push_u32_be(option)
+    out.push_u32_be(kind)
+    out.push_u32_be(length.to_u32())
+}
+
+priv fn client_request(export: Export, data: [u8], mut out: std.bytes.Bytes) -> Option<Step> {
+    let r = std.bytes.Reader.new(data)
+    let .Some(magic) = r.u32_be() else { return .None }
+    if magic != REQUEST_MAGIC { return ended(.BadMagic) }
+    let .Some(flags) = r.u16_be() else { return .None }
+    let .Some(command) = r.u16_be() else { return .None }
+    let .Some(cookie) = r.u64_be() else { return .None }
+    let .Some(offset) = r.u64_be() else { return .None }
+    let .Some(short_length) = r.u32_be() else { return .None }
+    let length = short_length.to_u64()
+
+    if command == CMD_DISCONNECT { return ended(.Disconnected) }
+    let payload: u64 = 0
+    if command == CMD_WRITE { payload = length }
+    // Decide before waiting for the data, so a false length can't fill the memory.
+    if payload > MAX_PAYLOAD { return ended(.WriteTooLong) }
+    // Even a refused write is followed by its data, which has to be skipped.
+    let .Some(body) = r.take(payload) else { return .None }
+
+    let item = Incoming.Flush { cookie }
+    if problem(export, command, flags, offset, length) is .Some(error) {
+        reply_error(mut out, cookie, error)
+        item = Incoming.Refused { cookie, command, error }
+    } else if command == CMD_READ {
+        item = Incoming.Read { cookie, offset, length }
+    } else if command == CMD_WRITE {
+        item = Incoming.Write { cookie, offset, fua: flags & 1 == 1, data: body.to_vec() }
+    }
+    Option.Some(Step { used: r.pos(), next: .Requests, item: .Some(move item) })
+}
+
+/// Why this disk refuses a request, if it does. The protocol names the error for most cases.
+priv fn problem(export: Export, command: u16, flags: u16, offset: u64, length: u64) -> Option<Error> {
+    // Forced (FUA, bit 0) is allowed on every command. No other flag was offered.
+    if flags > 1 { return .Some(Error.Invalid) }
+    if command == CMD_FLUSH {
+        if offset != 0 || length != 0 { return .Some(Error.Invalid) }
+        return .None
+    }
+    if command != CMD_READ && command != CMD_WRITE { return .Some(Error.Invalid) }
+    if length == 0 || length > MAX_PAYLOAD { return .Some(Error.Invalid) }
+    if offset % BLOCK_SIZE != 0 || length % BLOCK_SIZE != 0 { return .Some(Error.Invalid) }
+    // Written this way round because `offset + length` could overflow.
+    if offset > export.size || length > export.size - offset {
+        if command == CMD_WRITE { return .Some(Error.NoSpace) }
+        return .Some(Error.Invalid)
+    }
+    Option.None
+}
+
+/// Says that a write or flush finished.
+pub fn reply_done(mut out: std.bytes.Bytes, cookie: u64) { reply(mut out, cookie, 0) }
+
+/// Answers a read. `data` must be exactly as long as the request asked for.
+pub fn reply_data(mut out: std.bytes.Bytes, cookie: u64, data: [u8]) {
+    reply(mut out, cookie, 0)
+    out.push_bytes(data)
+}
+
+pub fn reply_error(mut out: std.bytes.Bytes, cookie: u64, error: Error) { reply(mut out, cookie, error.code()) }
+
+priv fn reply(mut out: std.bytes.Bytes, cookie: u64, code: u32) {
+    out.push_u32_be(REPLY_MAGIC)
+    out.push_u32_be(code)
+    out.push_u64_be(cookie)
+}

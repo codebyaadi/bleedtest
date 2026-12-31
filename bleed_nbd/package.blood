@@ -1,0 +1,9 @@
+/// The messages between the virtual machine and our disk, in the NBD protocol:
+/// https://github.com/NetworkBlockDevice/nbd/blob/master/doc/proto.md
+///
+/// Bytes in, requests and bytes out. `caps: []` keeps sockets and files out of this package.
+Package {
+    name: "bleed_nbd"
+    toolchain: "0.0.29"
+    caps: []
+}
