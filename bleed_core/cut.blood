@@ -1,0 +1,117 @@
+namespace bleed_core
+
+/// One block of one write. A large write can survive partly, so its blocks are kept or lost
+/// separately.
+@derive(Copy, Eq, Show) pub struct Unit {
+    /// The position of the write's `WriteStart` in the log.
+    write: u64,
+    block: u64,
+    content: u64,
+    /// Whether the block must survive the power cut.
+    required: bool,
+}
+
+/// What a power cut could leave on the disk.
+@derive(Eq, Show) pub struct Cut {
+    /// Every block that was sent to the disk, in the order it was sent.
+    units: Vec<Unit>,
+    /// Blocks written by two writes at the same time, sorted. Nobody can say which write lands last,
+    /// so never report a bug that depends on them.
+    uncertain: Vec<u64>,
+}
+
+/// A block that differs from the starting disk.
+@derive(Copy, Eq, Show) pub struct Change { block: u64, content: u64 }
+
+@derive(Copy) priv struct Write {
+    /// The position of its `WriteStart` in the log.
+    start: u64,
+    /// 1 for the first write to finish, 2 for the second, and so on. 0 while in progress.
+    finished: u64,
+    fua: bool,
+}
+
+/// The disk after a power cut that follows the first `n` events.
+pub fn Log.cut(log: Log, n: u64) -> Cut requires n <= log.len() {
+    let writes: Vec<Write> = []
+    let write_of: Map<u64, u64> = Map.new()
+    let in_progress: Vec<u64> = []
+    let uncertain: Vec<u64> = []
+    let finished: u64 = 0
+    // A flush covers the writes that had finished when it started, and only counts once it's done.
+    let covered_by: Map<u64, u64> = Map.new()
+    let permanent: u64 = 0
+
+    for i in 0..n {
+        match log.events[i] {
+            .WriteStart { id, block, contents, fua } => {
+                for other in in_progress {
+                    add_shared_blocks(log, writes[other].start, block, contents.len(), mut uncertain)
+                }
+                write_of.insert(id, writes.len())
+                in_progress.push(writes.len())
+                writes.push(Write { start: i, finished: 0, fua })
+            }
+            .WriteDone { id } => {
+                let which = write_of.get(id) ?? 0
+                finished += 1
+                writes[which].finished = finished
+                in_progress.retain { other => other != which }
+            }
+            .FlushStart { id } => { covered_by.insert(id, finished) }
+            .FlushDone { id } => { permanent = std.num.max(permanent, covered_by.get(id) ?? 0) }
+            .Ack { .. } => {}
+        }
+    }
+
+    let units: Vec<Unit> = []
+    for w in writes {
+        let required = w.finished > 0 && (w.fua || w.finished <= permanent)
+        if log.events[w.start] is .WriteStart { block, contents, .. } {
+            for k in 0..contents.len() {
+                units.push(Unit { write: w.start, block: block + k, content: contents[k], required })
+            }
+        }
+    }
+    uncertain.sort()
+    uncertain.dedup()
+    Cut { units, uncertain }
+}
+
+priv fn add_shared_blocks(log: Log, start: u64, block: u64, count: u64, mut shared: Vec<u64>) {
+    if log.events[start] is .WriteStart { block: other, contents, .. } {
+        let from = std.num.max(block, other)
+        let to = std.num.min(block + count, other + contents.len())
+        if from < to {
+            for b in from..to { shared.push(b) }
+        }
+    }
+}
+
+/// How many blocks may or may not survive.
+pub fn Cut.optional(cut: Cut) -> u64 {
+    let count: u64 = 0
+    for unit in cut.units {
+        if !unit.required { count += 1 }
+    }
+    count
+}
+
+/// One legal disk, as its changes from the starting disk, sorted by block. `keep` says, for each
+/// optional block in order, whether it survived.
+pub fn Cut.disk(cut: Cut, keep: [bool]) -> Vec<Change> requires keep.len() == cut.optional() {
+    let contents: Map<u64, u64> = Map.new()
+    let next: u64 = 0
+    for unit in cut.units {
+        let kept = unit.required
+        if !unit.required {
+            kept = keep[next]
+            next += 1
+        }
+        if kept { contents.insert(unit.block, unit.content) }
+    }
+    let changes: Vec<Change> = []
+    for (block, content) in contents.entries() { changes.push(Change { block, content }) }
+    changes.sort_by_key { c => c.block }
+    changes
+}

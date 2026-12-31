@@ -1,0 +1,35 @@
+# Tests the power-cut rules. Needs no virtual machine.
+name: bleed_core
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - bleed_core/**
+      - .github/workflows/bleed-core.yml
+      - .github/actions/install-blood/**
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+    working-directory: bleed_core
+
+jobs:
+  test:
+    name: Test the power-cut rules
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/install-blood
+      - name: Check
+        run: blood check
+      - name: Test
+        run: time blood test --slowest 5
+      - name: Try 1,000 random logs
+        run: time blood test -k "random logs" --seeds 0:1000

@@ -1,0 +1,62 @@
+namespace bleed_core
+
+/// One thing the disk server saw. Every write and flush has its own `id`, never reused in a log.
+///
+/// `contents` has one number per 4096-byte block, starting at `block`. Equal numbers must mean equal
+/// bytes; the bytes themselves stay on disk, outside this package.
+@derive(Eq, Show) pub enum Event {
+    WriteStart { id: u64, block: u64, contents: Vec<u64>, fua: bool },
+    /// The guest was told that the write finished. It may still be only in the drive's cache.
+    WriteDone { id: u64 },
+    FlushStart { id: u64 },
+    FlushDone { id: u64 },
+    /// The app said that something was saved.
+    Ack { text: str },
+}
+
+/// Why an event can't come next. `at` is its position in the log.
+@derive(Copy, Eq, Show) pub enum LogError {
+    ReusedId { at: u64 },
+    /// A `WriteDone` or `FlushDone` with no matching start, or a second one.
+    NotStarted { at: u64 },
+    EmptyWrite { at: u64 },
+    PastEndOfDisk { at: u64 },
+}
+
+@derive(Copy, Eq) priv enum IdState { Unused, Writing, Flushing, Finished }
+
+/// A recording that is known to make sense: `append` refuses anything else.
+pub struct Log { priv events: Vec<Event>, priv ids: Map<u64, IdState> }
+
+pub fn Log.new() -> Log { Log { events: [], ids: Map.new() } }
+
+pub fn Log.len(log: Log) -> u64 { log.events.len() }
+
+/// Adds an event, or leaves the log unchanged and says why it can't.
+pub fn Log.append(mut log: Log, move event: Event) -> () fails { LogError } {
+    let at = log.events.len()
+    match event {
+        .WriteStart { id, block, contents, .. } => {
+            if log.id_state(id) != .Unused { fail .ReusedId { at } }
+            if contents.is_empty() { fail .EmptyWrite { at } }
+            if contents.len() > std.u64.MAX - block { fail .PastEndOfDisk { at } }
+            log.ids.insert(id, .Writing)
+        }
+        .WriteDone { id } => {
+            if log.id_state(id) != .Writing { fail .NotStarted { at } }
+            log.ids.insert(id, .Finished)
+        }
+        .FlushStart { id } => {
+            if log.id_state(id) != .Unused { fail .ReusedId { at } }
+            log.ids.insert(id, .Flushing)
+        }
+        .FlushDone { id } => {
+            if log.id_state(id) != .Flushing { fail .NotStarted { at } }
+            log.ids.insert(id, .Finished)
+        }
+        .Ack { .. } => {}
+    }
+    log.events.push(move event)
+}
+
+priv fn Log.id_state(log: Log, id: u64) -> IdState { log.ids.get(id) ?? IdState.Unused }

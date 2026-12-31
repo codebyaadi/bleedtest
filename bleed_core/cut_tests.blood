@@ -1,0 +1,274 @@
+namespace bleed_core
+
+// The slow version. It follows the four rules in DESIGN.md word for word by searching the whole log
+// again for every question. It must share no code with `Log.cut`.
+
+fn slow_done(log: Log, id: u64, before: u64) -> bool {
+    for i in 0..before {
+        if log.events[i] is .WriteDone { id: done } { if done == id { return true } }
+    }
+    false
+}
+
+/// Rule 1: `WriteDone` came before the `FlushStart` of a flush that finished by the cut.
+fn slow_flushed(log: Log, id: u64, n: u64) -> bool {
+    for start in 0..n {
+        if log.events[start] is .FlushStart { id: flush } {
+            for end in 0..n {
+                if log.events[end] is .FlushDone { id: ended } {
+                    if ended == flush && slow_done(log, id, start) { return true }
+                }
+            }
+        }
+    }
+    false
+}
+
+fn slow_cut(log: Log, n: u64) -> Cut {
+    let units: Vec<Unit> = []
+    let uncertain: Vec<u64> = []
+    // Rule 4: only writes that started by the cut exist.
+    for i in 0..n {
+        if log.events[i] is .WriteStart { id, block, contents, fua } {
+            // Rules 1 and 2 decide what must survive. Rule 3 is everything else.
+            let required = slow_flushed(log, id, n) || (fua && slow_done(log, id, n))
+            for k in 0..contents.len() {
+                units.push(Unit { write: i, block: block + k, content: contents[k], required })
+                if slow_clash(log, i, block + k) { uncertain.push(block + k) }
+            }
+        }
+    }
+    uncertain.sort()
+    uncertain.dedup()
+    Cut { units, uncertain }
+}
+
+/// Whether an earlier write to `block` was still in progress when the write at `at` started.
+fn slow_clash(log: Log, at: u64, block: u64) -> bool {
+    for i in 0..at {
+        if log.events[i] is .WriteStart { id, block: first, contents, .. } {
+            let touches = block >= first && block < first + contents.len()
+            if touches && !slow_done(log, id, at) { return true }
+        }
+    }
+    false
+}
+
+/// Every legal disk, by trying all combinations of all blocks and dropping the illegal ones.
+fn slow_disks(cut: Cut) -> Vec<str> {
+    let disks: Vec<str> = []
+    let total = cut.units.len()
+    for mask in 0..(1u64 << total) {
+        let legal = true
+        for i in 0..total {
+            if cut.units[i].required && (mask >> i) & 1 == 0 { legal = false }
+        }
+        if legal {
+            let text = ""
+            for block in 0..8u64 {
+                // The last surviving write to a block wins.
+                let content: u64 = 0
+                for i in 0..total {
+                    if cut.units[i].block == block && (mask >> i) & 1 == 1 { content = cut.units[i].content }
+                }
+                if content > 0 { text.push("$block=$content ") }
+            }
+            disks.push(text)
+        }
+    }
+    disks.sort()
+    disks.dedup()
+    disks
+}
+
+fn fast_disks(cut: Cut) -> Vec<str> {
+    let disks: Vec<str> = []
+    let total = cut.optional()
+    for mask in 0..(1u64 << total) {
+        let keep: Vec<bool> = []
+        for i in 0..total { keep.push((mask >> i) & 1 == 1) }
+        let text = ""
+        for change in cut.disk(keep) { text.push("${change.block}=${change.content} ") }
+        disks.push(text)
+    }
+    disks.sort()
+    disks.dedup()
+    disks
+}
+
+fn write(id: u64, block: u64, count: u64, fua: bool) -> Event {
+    let contents: Vec<u64> = []
+    for k in 0..count { contents.push(id * 10 + k) }
+    Event.WriteStart { id, block, contents, fua }
+}
+
+fn log_of(move events: Vec<Event>) -> Log fails { LogError } {
+    let log = Log.new()
+    for event in move events { log.append(move event)? }
+    log
+}
+
+fn required(log: Log, n: u64) -> Vec<bool> { [u.required for u in log.cut(n).units] }
+
+test "rule 1: a finished flush protects writes that finished before it started" {
+    let log = log_of([write(1, 0, 1, false), .WriteDone { id: 1 }, .FlushStart { id: 2 }, .FlushDone { id: 2 }])?
+    assert required(log, 4) == [true]
+    // The flush hasn't finished yet.
+    assert required(log, 3) == [false]
+}
+
+test "rule 1: a flush does not protect a write still in progress when it starts" {
+    let log = log_of([write(1, 0, 1, false), .FlushStart { id: 2 }, .WriteDone { id: 1 }, .FlushDone { id: 2 }])?
+    assert required(log, 4) == [false]
+}
+
+test "rule 1: an older flush finishing late takes nothing back" {
+    let log = log_of([
+        .FlushStart { id: 1 }, write(2, 0, 1, false), .WriteDone { id: 2 },
+        .FlushStart { id: 3 }, .FlushDone { id: 3 }, .FlushDone { id: 1 },
+    ])?
+    assert required(log, 6) == [true]
+}
+
+test "rule 2: a forced write is protected once it finishes" {
+    let log = log_of([write(1, 0, 1, true), .WriteDone { id: 1 }])?
+    assert required(log, 1) == [false]
+    assert required(log, 2) == [true]
+}
+
+test "rules 3 and 4: started writes may survive, later ones can't exist" {
+    let log = log_of([write(1, 0, 2, false), write(2, 5, 1, false)])?
+    assert log.cut(0).units.len() == 0
+    assert required(log, 1) == [false, false]
+    assert fast_disks(log.cut(1)) == ["", "0=10 ", "0=10 1=11 ", "1=11 "]
+}
+
+test "the later write to a block wins" {
+    let log = log_of([write(1, 0, 1, false), .WriteDone { id: 1 }, write(2, 0, 1, false)])?
+    let cut = log.cut(3)
+    assert cut.disk([true, true]) == [Change { block: 0, content: 20 }]
+    assert cut.disk([true, false]) == [Change { block: 0, content: 10 }]
+    assert cut.uncertain.is_empty()
+}
+
+test "overlapping writes in progress are uncertain only where they overlap" {
+    let log = log_of([write(1, 0, 2, false), write(2, 1, 2, false)])?
+    assert log.cut(1).uncertain.is_empty()
+    assert log.cut(2).uncertain == [1]
+}
+
+test "a log refuses events that make no sense" {
+    let log = log_of([write(1, 0, 1, false), .WriteDone { id: 1 }, .FlushStart { id: 2 }])?
+    assert refusal(mut log, write(1, 0, 1, false)) == .Some(LogError.ReusedId { at: 3 })
+    assert refusal(mut log, .FlushStart { id: 1 }) == .Some(LogError.ReusedId { at: 3 })
+    assert refusal(mut log, .WriteDone { id: 1 }) == .Some(LogError.NotStarted { at: 3 })
+    assert refusal(mut log, .WriteDone { id: 2 }) == .Some(LogError.NotStarted { at: 3 })
+    assert refusal(mut log, .FlushDone { id: 9 }) == .Some(LogError.NotStarted { at: 3 })
+    assert refusal(mut log, write(3, 0, 0, false)) == .Some(LogError.EmptyWrite { at: 3 })
+    assert refusal(mut log, write(3, std.u64.MAX, 1, false)) == .Some(LogError.PastEndOfDisk { at: 3 })
+    assert log.len() == 3
+    // A refused event leaves its id free.
+    assert refusal(mut log, write(3, 0, 1, false)) == .None
+}
+
+fn refusal(mut log: Log, move event: Event) -> Option<LogError> {
+    try { log.append(move event)?; Option.None } catch { e => Option.Some(e) }
+}
+
+// Every order in which a few writes and flushes can start and finish.
+
+@derive(Copy) struct Op { flush: bool, block: u64, count: u64, fua: bool }
+
+@derive(Copy) struct Tally { checked: u64 = 0, wrong: u64 = 0 }
+
+fn op_event(op: Op, id: u64, starting: bool) -> Event {
+    if op.flush {
+        if starting { Event.FlushStart { id } } else { Event.FlushDone { id } }
+    } else {
+        if starting { write(id, op.block, op.count, op.fua) } else { Event.WriteDone { id } }
+    }
+}
+
+fn try_every_order(ops: [Op], log: Log, progress: [u64], mut tally: Tally) -> () fails { LogError } {
+    tally.checked += 1
+    if log.cut(log.len()) != slow_cut(log, log.len()) { tally.wrong += 1 }
+    for i in 0..ops.len() {
+        if progress[i] < 2 {
+            let longer = log.clone()
+            longer.append(op_event(ops[i], i + 1, progress[i] == 0))?
+            let next = progress.to_vec()
+            next[i] += 1
+            try_every_order(ops, longer, next, mut tally)?
+        }
+    }
+}
+
+test "fast and slow agree on every order of two writes and two flushes" {
+    let tally = Tally {}
+    let flush = Op { flush: true, block: 0, count: 0, fua: false }
+    for second in 0..3u64 {
+        for forced in 0..4u64 {
+            let a = Op { flush: false, block: 0, count: 2, fua: forced & 1 == 1 }
+            let b = Op { flush: false, block: second, count: 1, fua: forced & 2 == 2 }
+            try_every_order([a, b, flush, flush], Log.new(), [0, 0, 0, 0], mut tally)?
+        }
+    }
+    assert tally.wrong == 0
+    // Guards against a search that quietly checks nothing.
+    assert tally.checked > 50000
+}
+
+test "fast and slow agree on every order of three writes and a flush" {
+    let tally = Tally {}
+    let flush = Op { flush: true, block: 0, count: 0, fua: false }
+    for forced in 0..8u64 {
+        let a = Op { flush: false, block: 0, count: 2, fua: forced & 1 == 1 }
+        let b = Op { flush: false, block: 1, count: 2, fua: forced & 2 == 2 }
+        let c = Op { flush: false, block: 0, count: 1, fua: forced & 4 == 4 }
+        try_every_order([a, b, c, flush], Log.new(), [0, 0, 0, 0], mut tally)?
+    }
+    assert tally.wrong == 0
+    assert tally.checked > 30000
+}
+
+fn random_log(mut t: std.Tape) -> Log fails { LogError } {
+    let log = Log.new()
+    let writing: Vec<u64> = []
+    let flushing: Vec<u64> = []
+    let writes: u64 = 0
+    let next: u64 = 1
+    for _ in 0..t.pick(15) {
+        let kind = t.pick(5)
+        if kind == 0 && writes < 4 {
+            log.append(write(next, t.pick(4), 1 + t.pick(2), t.pick(4) == 3))?
+            writing.push(next)
+            writes += 1
+            next += 1
+        }
+        if kind == 1 && !writing.is_empty() {
+            let id = writing[t.pick(writing.len())]
+            writing.retain { other => other != id }
+            log.append(.WriteDone { id })?
+        }
+        if kind == 2 {
+            log.append(.FlushStart { id: next })?
+            flushing.push(next)
+            next += 1
+        }
+        if kind == 3 && !flushing.is_empty() {
+            let id = flushing[t.pick(flushing.len())]
+            flushing.retain { other => other != id }
+            log.append(.FlushDone { id })?
+        }
+        if kind == 4 { log.append(.Ack { text: "saved" })? }
+    }
+    log
+}
+
+test "fast and slow give the same legal disks for random logs" (seed: u64, mut t: std.Tape) {
+    let log = random_log(mut t)?
+    let n = t.pick(log.len() + 1)
+    let slow = slow_cut(log, n)
+    assert log.cut(n) == slow
+    assert fast_disks(log.cut(n)) == slow_disks(slow)
+}

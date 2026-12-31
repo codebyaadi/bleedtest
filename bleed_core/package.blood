@@ -1,0 +1,7 @@
+/// The power-cut rules (DESIGN.md, section 6). `caps: []` keeps this package away from files, the
+/// network and the clock, so the same log always gives the same answer.
+Package {
+    name: "bleed_core"
+    toolchain: "0.0.29"
+    caps: []
+}
