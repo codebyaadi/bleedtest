@@ -33,3 +33,5 @@ jobs:
         run: time blood test --slowest 5
       - name: Try 1,000 random logs
         run: time blood test -k "random logs" --seeds 0:1000
+      - name: Plant mistakes that the tests must catch
+        run: time bash mutants.sh
