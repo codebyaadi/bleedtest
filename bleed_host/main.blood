@@ -99,8 +99,10 @@ priv fn image(folder: str, events_text: str, keep_text: str, file: str) -> ()
 {
     if keep_text != "all" && keep_text != "none" { fail Problem { message: USAGE } }
     let text = std.sys.Fs.read_text("$folder/events.txt")?
-    let lines = std.text.lines_views(text)
-    if lines.is_empty() { fail Problem { message: "the recording is empty" } }
+    // A cut-off last line could still look like an event, such as "w 1" from "w 12".
+    if !text.ends_with("\n") { fail Problem { message: "the recording is cut off" } }
+    let lines = std.text.split(text, "\n")
+    lines.truncate(lines.len() - 1)
     let header = std.text.split(lines[0], " ")
     if header.len() != 4 || header[0] != "bleedtest" || header[1] != "1" || header[2] != "4096" {
         fail Problem { message: "this isn't a version 1 recording" }
