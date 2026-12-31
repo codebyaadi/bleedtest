@@ -152,7 +152,8 @@ A **legal disk state** is the starting disk, plus all writes from rules 1 and 2,
 - **Ids are never reused.** NBD lets a client reuse a request number once it is finished, so the disk server must give each request its own id in the log.
 - **Torn writes:** a large write may survive partly. Version 1 presents a disk with 4096-byte logical blocks and treats each block as all-or-nothing. Large writes are split into blocks that can be lost separately.
 - **Ack timing:** an `Ack` travels over a different channel from disk traffic, so it may arrive late. That is safe: a late `Ack` can only make us expect *less*. We must never record one early.
-- **Discard and write-zeroes:** not advertised in version 1, so the guest shouldn't send them. Unknown commands stop the recording with an error.
+- **Discard and write-zeroes:** not advertised in version 1, so the guest shouldn't send them. `bleed_nbd` answers any refused request with an error and reports it, and the disk server then stops the recording.
+- **Block size:** a client that doesn't ask for the block size during the handshake is turned away, because it might send writes smaller than a block.
 
 ### Required QEMU behavior
 
@@ -655,7 +656,7 @@ Agent mode does not change these. Phase 1 comes first.
 1. [ ] Install Blood on Windows, pin its version and create the workspace
 2. [x] Create the public GitHub repository, and confirm that a VM boots with KVM there
 3. [x] Write `bleed_core`: the event types and the four rules in section 6, with the slow comparison version
-4. [ ] Write `bleed_nbd`: handshake, read, write, flush and disconnect
+4. [x] Write `bleed_nbd`: handshake, read, write, flush and disconnect
 5. [ ] Boot a VM with the Blood disk attached (on GitHub, like all VM steps)
 6. [ ] Reproduce the Valkey bug by following the issue's own steps *without* Bleedtest, to have a trusted reference
 7. [ ] Reproduce it with Bleedtest
