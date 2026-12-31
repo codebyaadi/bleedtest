@@ -59,9 +59,9 @@ priv fn unescape(text: str) -> Option<Event> {
     let escaped = false
     for c in text.chars() {
         if escaped {
-            if c == 'n' { out.push_char('\n') }
-            else if c == 'r' { out.push_char('\r') }
-            else if c == '\\' { out.push_char('\\') }
+            if c == 'n' { out.push("\n") }
+            else if c == 'r' { out.push("\r") }
+            else if c == '\\' { out.push("\\") }
             else { return .None }
             escaped = false
         } else if c == '\\' {

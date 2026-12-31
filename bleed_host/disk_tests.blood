@@ -40,7 +40,7 @@ test "reads see the latest writes, and zeros elsewhere" {
         let want = std.bytes.Bytes.new()
         bleed_nbd.reply_done(mut want, 5)
         for value in [0u8, 8, 0, 9] { want.push_bytes(block_of(value)) }
-        assert out == want
+        assert out.into_vec() == want.into_vec()
     }
 }
 

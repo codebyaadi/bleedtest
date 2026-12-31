@@ -22,7 +22,8 @@ test "random events are read back unchanged" (seed: u64, mut t: std.Tape) {
     if kind == 2 { event = Event.FlushDone { id } }
     if kind == 3 {
         let text = ""
-        for _ in 0..t.pick(8) { text.push_char(['a', ' ', '\n', '\r', '\\', 'n', 'é'][t.pick(7)]) }
+        let parts: Vec<str> = ["a", " ", "\n", "\r", "\\", "n", "é"]
+        for _ in 0..t.pick(8) { text.push(parts[t.pick(7)]) }
         event = Event.Ack { text }
     }
     if kind == 4 {

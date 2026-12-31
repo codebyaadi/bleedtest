@@ -31,6 +31,7 @@ jobs:
       - name: Build the disk server
         run: time blood build bleed_host.main --release -o "$RUNNER_TEMP/bleed_host"
       - name: Install QEMU and get a kernel
+        id: tools
         run: |
           sudo apt-get update -q
           sudo apt-get install -y -q --no-install-recommends \
@@ -46,5 +47,5 @@ jobs:
       - name: Use it with QEMU's disk tools
         run: time bash tests/disk-tools.sh "$RUNNER_TEMP/bleed_host"
       - name: Use it in a Linux VM
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.tools.outcome == 'success' }}
         run: time bash tests/disk-vm.sh "$RUNNER_TEMP/bleed_host" "$RUNNER_TEMP/vmlinuz"
