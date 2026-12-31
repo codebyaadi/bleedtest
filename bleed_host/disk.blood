@@ -1,0 +1,130 @@
+namespace bleed_host
+
+/// Stop before a recording fills the computer: 1 GiB of written blocks.
+priv const MAX_BLOCKS: u64 = 262144
+
+/// Why a recording ended.
+@derive(Copy, Eq, Show) pub enum Stop {
+    /// The client left, or its connection ended.
+    Left,
+    /// The client broke the protocol, or can't use this disk.
+    Broken { why: bleed_nbd.End },
+    /// The client asked for something that can't be recorded.
+    CannotRecord { command: u16 },
+    Full,
+}
+
+/// A disk that starts out full of zeros and remembers every version of every block.
+pub struct Disk {
+    priv log: bleed_core.Log,
+    /// The latest content number of each block. A missing block is still zeros.
+    priv latest: Map<u64, u64>,
+    priv next_id: u64,
+    /// The next free place in the blocks file. It doubles as the content number.
+    priv next_content: u64,
+    /// Events that aren't in the events file yet.
+    priv lines: str,
+}
+
+pub fn Disk.new() -> Disk {
+    Disk { log: bleed_core.Log.new(), latest: Map.new(), next_id: 1, next_content: 0, lines: "" }
+}
+
+/// Handles requests that arrived together, writing data to `blocks` and replies to `out`. Save
+/// `take_lines` before sending `out`, so the record is never behind what the client was told.
+///
+/// All starts are recorded before any finish. The client sent these requests without waiting for a
+/// reply, so a flush among them doesn't protect the writes among them.
+pub fn Disk.handle(
+    mut disk: Disk, blocks: std.os.Fd, items: [bleed_nbd.Incoming], mut out: std.bytes.Bytes,
+) -> Option<Stop> needs { std.sys.Fs } fails { std.sys.IoError, bleed_core.LogError } {
+    let finished: Vec<bleed_core.Event> = []
+    let stop: Option<Stop> = .None
+    for item in items {
+        match item {
+            .Read { cookie, offset, length } => {
+                let data = disk.read(blocks, offset / bleed_nbd.BLOCK_SIZE, length / bleed_nbd.BLOCK_SIZE)?
+                bleed_nbd.reply_data(mut out, cookie, data)
+            }
+            .Write { cookie, offset, fua, data } => {
+                let count = data.len() / bleed_nbd.BLOCK_SIZE
+                if disk.next_content + count > MAX_BLOCKS {
+                    bleed_nbd.reply_error(mut out, cookie, .NoSpace)
+                    stop = .Some(Stop.Full)
+                    break
+                }
+                let id = disk.new_id()
+                disk.write(blocks, id, offset / bleed_nbd.BLOCK_SIZE, fua, data)?
+                finished.push(bleed_core.Event.WriteDone { id })
+                bleed_nbd.reply_done(mut out, cookie)
+            }
+            .Flush { cookie } => {
+                let id = disk.new_id()
+                disk.record(bleed_core.Event.FlushStart { id })?
+                finished.push(bleed_core.Event.FlushDone { id })
+                bleed_nbd.reply_done(mut out, cookie)
+            }
+            .Refused { command, .. } => {
+                stop = .Some(Stop.CannotRecord { command })
+                break
+            }
+            .End { why } => {
+                stop = .Some(Stop.Broken { why })
+                if why == .Disconnected { stop = .Some(Stop.Left) }
+            }
+        }
+    }
+    for event in move finished { disk.record(move event)? }
+    stop
+}
+
+/// The events since the last call, one per line.
+pub fn Disk.take_lines(mut disk: Disk) -> str {
+    let lines = disk.lines.clone()
+    disk.lines = ""
+    lines
+}
+
+pub fn Disk.events(disk: Disk) -> u64 { disk.log.len() }
+
+priv fn Disk.new_id(mut disk: Disk) -> u64 {
+    let id = disk.next_id
+    disk.next_id += 1
+    id
+}
+
+priv fn Disk.record(mut disk: Disk, move event: bleed_core.Event) -> () fails { bleed_core.LogError } {
+    let line = event.line()
+    disk.log.append(move event)?
+    disk.lines.push(line)
+    disk.lines.push("\n")
+}
+
+priv fn Disk.write(
+    mut disk: Disk, blocks: std.os.Fd, id: u64, block: u64, fua: bool, data: [u8],
+) -> () needs { std.sys.Fs } fails { std.sys.IoError, bleed_core.LogError } {
+    let first = disk.next_content
+    let _ = std.sys.Fs.write_at(blocks, first * bleed_nbd.BLOCK_SIZE, data)?
+    let contents: Vec<u64> = []
+    for i in 0..data.len() / bleed_nbd.BLOCK_SIZE {
+        contents.push(first + i)
+        disk.latest.insert(block + i, first + i)
+    }
+    disk.next_content = first + contents.len()
+    disk.record(bleed_core.Event.WriteStart { id, block, contents, fua })?
+}
+
+priv fn Disk.read(
+    disk: Disk, blocks: std.os.Fd, block: u64, count: u64,
+) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let data = std.bytes.Bytes.with_capacity(count * bleed_nbd.BLOCK_SIZE)
+    for b in block..block + count {
+        if disk.latest.contains(b) {
+            let content = disk.latest.get(b) ?? 0
+            let _ = std.sys.Fs.read_at(blocks, content * bleed_nbd.BLOCK_SIZE, bleed_nbd.BLOCK_SIZE, mut data)?
+        }
+        // Zeros for a block that was never written.
+        data.resize((b - block + 1) * bleed_nbd.BLOCK_SIZE, 0)
+    }
+    data.into_vec()
+}

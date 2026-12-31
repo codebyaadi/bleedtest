@@ -4,6 +4,5 @@
 /// Bytes in, requests and bytes out. `caps: []` keeps sockets and files out of this package.
 Package {
     name: "bleed_nbd"
-    toolchain: "0.0.29"
     caps: []
 }

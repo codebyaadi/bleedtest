@@ -1,0 +1,75 @@
+namespace bleed_core
+
+// The recording format, one event per line. It is plain text so that any language can read it.
+//
+//   W <id> <block> <f or -> <content> <content> ...   a write started; f means forced (FUA)
+//   w <id>                                            it finished
+//   F <id>                                            a flush started
+//   f <id>                                            it finished
+//   A <text>                                          the app said that something was saved
+
+/// The line for an event, without a line break at the end.
+pub fn Event.line(event: Event) -> str {
+    match event {
+        .WriteStart { id, block, contents, fua } => {
+            let mark = "-"
+            if fua { mark = "f" }
+            let text = "W $id $block $mark"
+            for content in contents { text.push(" $content") }
+            text
+        }
+        .WriteDone { id } => "w $id",
+        .FlushStart { id } => "F $id",
+        .FlushDone { id } => "f $id",
+        .Ack { text } => {
+            let safe = text.replace("\\", "\\\\").replace("\n", "\\n").replace("\r", "\\r")
+            "A $safe"
+        }
+    }
+}
+
+/// Reads a line written by `Event.line`. `.None` if it isn't one.
+pub fn parse_event(line: str) -> Option<Event> {
+    if line.starts_with("A ") { return unescape(line[2..]) }
+    let parts = std.text.split(line, " ")
+    if parts.len() < 2 { return .None }
+    let .Some(id) = number(parts[1]) else { return .None }
+    if parts[0] == "W" {
+        if parts.len() < 5 { return .None }
+        let .Some(block) = number(parts[2]) else { return .None }
+        if parts[3] != "f" && parts[3] != "-" { return .None }
+        let contents: Vec<u64> = []
+        for i in 4..parts.len() {
+            let .Some(content) = number(parts[i]) else { return .None }
+            contents.push(content)
+        }
+        return Option.Some(Event.WriteStart { id, block, contents, fua: parts[3] == "f" })
+    }
+    if parts.len() != 2 { return .None }
+    if parts[0] == "w" { return Option.Some(Event.WriteDone { id }) }
+    if parts[0] == "F" { return Option.Some(Event.FlushStart { id }) }
+    if parts[0] == "f" { return Option.Some(Event.FlushDone { id }) }
+    Option.None
+}
+
+priv fn number(text: str) -> Option<u64> { try std.num.parse_u64(text) }
+
+priv fn unescape(text: str) -> Option<Event> {
+    let out = ""
+    let escaped = false
+    for c in text.chars() {
+        if escaped {
+            if c == 'n' { out.push_char('\n') }
+            else if c == 'r' { out.push_char('\r') }
+            else if c == '\\' { out.push_char('\\') }
+            else { return .None }
+            escaped = false
+        } else if c == '\\' {
+            escaped = true
+        } else {
+            out.push_char(c)
+        }
+    }
+    if escaped { return .None }
+    Option.Some(Event.Ack { text: out })
+}

@@ -1,0 +1,5 @@
+/// `m0/hello` stays out: it is a separate check with its own version pin.
+Workspace {
+    members: ["bleed_core", "bleed_nbd", "bleed_host"]
+    toolchain: "0.0.29"
+}

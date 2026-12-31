@@ -1,0 +1,50 @@
+# Milestone M1 (see DESIGN.md): a Linux VM uses the disk written in Blood.
+name: Disk server
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - bleed_*/**
+      - tests/disk-*.sh
+      - workspace.blood
+      - .github/workflows/disk.yml
+      - .github/actions/install-blood/**
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  disk:
+    name: Disk server
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/install-blood
+      - name: Build the disk server
+        run: time blood build bleed_host.main --release -o "$RUNNER_TEMP/bleed_host"
+      - name: Install QEMU and get a kernel
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends \
+            qemu-system-x86 qemu-utils libnbd-bin busybox-static cpio
+          mkdir "$RUNNER_TEMP/kernel"
+          cd "$RUNNER_TEMP/kernel"
+          package=$(apt-cache depends linux-image-virtual \
+            | awk '$1 == "Depends:" && $2 ~ /^linux-image-[0-9]/ && !found { print $2; found = 1 }')
+          apt-get download "$package"
+          dpkg-deb -x ./*.deb files
+          cp files/boot/vmlinuz-* "$RUNNER_TEMP/vmlinuz"
+          sudo chmod 666 /dev/kvm
+      - name: Use it with QEMU's disk tools
+        run: time bash tests/disk-tools.sh "$RUNNER_TEMP/bleed_host"
+      - name: Use it in a Linux VM
+        if: ${{ !cancelled() }}
+        run: time bash tests/disk-vm.sh "$RUNNER_TEMP/bleed_host" "$RUNNER_TEMP/vmlinuz"

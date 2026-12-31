@@ -28,17 +28,19 @@ jobs:
 
       - uses: ./.github/actions/install-blood
 
+      # Outside the repository, so it isn't part of Bleedtest's workspace.
       - name: Show versions
         run: |
+          cp -r m0/hello "$RUNNER_TEMP/first"
           blood --version
           clang --version | head -1
 
       - name: Run the tests
-        working-directory: m0/hello
+        working-directory: ${{ runner.temp }}/first
         run: blood test
 
       - name: Build and run the program
-        working-directory: m0/hello
+        working-directory: ${{ runner.temp }}/first
         run: |
           blood build hello.main -o "$RUNNER_TEMP/hello"
           output=$("$RUNNER_TEMP/hello")

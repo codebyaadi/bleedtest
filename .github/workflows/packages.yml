@@ -7,6 +7,7 @@ on:
     paths:
       - bleed_*/**
       - tools/**
+      - workspace.blood
       - .github/workflows/packages.yml
       - .github/actions/install-blood/**
 
@@ -19,13 +20,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        package: [bleed_core, bleed_nbd]
+        package: [bleed_core, bleed_nbd, bleed_host]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     defaults:
       run:
         shell: bash
-        working-directory: ${{ matrix.package }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -34,8 +34,10 @@ jobs:
       - name: Check
         run: blood check
       - name: Test
-        run: time blood test --slowest 5
+        run: time blood test ${{ matrix.package }} --slowest 5
       - name: Try 1,000 random inputs
-        run: time blood test -k random --seeds 0:1000
+        if: matrix.package != 'bleed_host'
+        run: time blood test ${{ matrix.package }} -k random --seeds 0:1000
       - name: Plant mistakes that the tests must catch
-        run: time bash mutants.sh
+        if: matrix.package != 'bleed_host'
+        run: time bash ${{ matrix.package }}/mutants.sh

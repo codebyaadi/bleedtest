@@ -1,0 +1,36 @@
+namespace bleed_core
+
+test "each kind of event has its own line" {
+    assert Event.WriteStart { id: 1, block: 8, contents: [5, 6], fua: true }.line() == "W 1 8 f 5 6"
+    assert Event.WriteStart { id: 1, block: 8, contents: [5], fua: false }.line() == "W 1 8 - 5"
+    assert Event.WriteDone { id: 2 }.line() == "w 2"
+    assert Event.FlushStart { id: 3 }.line() == "F 3"
+    assert Event.FlushDone { id: 3 }.line() == "f 3"
+    assert Event.Ack { text: "saved\nnote \\1" }.line() == "A saved\\nnote \\\\1"
+}
+
+test "lines that aren't events are refused" {
+    let bad: Vec<str> = ["", "W", "w", "w x", "w 1 2", "X 1", "W 1 2 -", "W 1 2 x 3", "W 1 2 - x", "A a\\", "A \\q", "w -1"]
+    for line in bad { assert parse_event(line) == .None }
+}
+
+test "random events are read back unchanged" (seed: u64, mut t: std.Tape) {
+    let id = t.pick(std.u64.MAX)
+    let event = Event.WriteDone { id }
+    let kind = t.pick(5)
+    if kind == 1 { event = Event.FlushStart { id } }
+    if kind == 2 { event = Event.FlushDone { id } }
+    if kind == 3 {
+        let text = ""
+        for _ in 0..t.pick(8) { text.push_char(['a', ' ', '\n', '\r', '\\', 'n', 'é'][t.pick(7)]) }
+        event = Event.Ack { text }
+    }
+    if kind == 4 {
+        let contents: Vec<u64> = [t.pick(100)]
+        for _ in 0..t.pick(4) { contents.push(t.pick(std.u64.MAX)) }
+        event = Event.WriteStart { id, block: t.pick(1000), contents, fua: t.pick(2) == 1 }
+    }
+    let line = event.line()
+    assert !line.contains("\n")
+    assert parse_event(line) == .Some(event)
+}

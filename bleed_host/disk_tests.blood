@@ -1,0 +1,58 @@
+namespace bleed_host
+
+fn block_of(value: u8) -> Vec<u8> {
+    let b = std.bytes.Bytes.zeroed(4096)
+    b.clear()
+    b.resize(4096, value)
+    b.into_vec()
+}
+
+fn write(cookie: u64, block: u64, value: u8) -> bleed_nbd.Incoming {
+    bleed_nbd.Incoming.Write { cookie, offset: block * 4096, fua: false, data: block_of(value) }
+}
+
+test "a flush doesn't protect writes that arrived with it" {
+    provide { std.sys.MemFs } {
+        let blocks = std.sys.Fs.open("blocks", std.sys.OpenHow.ReadWriteCreateNew)?
+        defer std.sys.Fs.close_quiet(move blocks)
+        let disk = Disk.new()
+        let out = std.bytes.Bytes.new()
+        // Together: the client can't have seen the write finish before it asked for the flush.
+        assert disk.handle(blocks, [write(1, 0, 7), .Flush { cookie: 2 }], mut out)? == .None
+        assert disk.take_lines() == "W 1 0 - 0\nF 2\nw 1\nf 2\n"
+        // Apart: it can.
+        let _ = disk.handle(blocks, [write(3, 0, 8)], mut out)?
+        let _ = disk.handle(blocks, [.Flush { cookie: 4 }], mut out)?
+        assert disk.take_lines() == "W 3 0 - 1\nw 3\nF 4\nf 4\n"
+        assert disk.take_lines() == ""
+    }
+}
+
+test "reads see the latest writes, and zeros elsewhere" {
+    provide { std.sys.MemFs } {
+        let blocks = std.sys.Fs.open("blocks", std.sys.OpenHow.ReadWriteCreateNew)?
+        defer std.sys.Fs.close_quiet(move blocks)
+        let disk = Disk.new()
+        let out = std.bytes.Bytes.new()
+        let _ = disk.handle(blocks, [write(1, 1, 7), write(2, 1, 8), write(3, 3, 9)], mut out)?
+        out.clear()
+        let _ = disk.handle(blocks, [.Read { cookie: 5, offset: 0, length: 16384 }], mut out)?
+        let want = std.bytes.Bytes.new()
+        bleed_nbd.reply_done(mut want, 5)
+        for value in [0u8, 8, 0, 9] { want.push_bytes(block_of(value)) }
+        assert out == want
+    }
+}
+
+test "a request that can't be recorded stops the recording" {
+    provide { std.sys.MemFs } {
+        let blocks = std.sys.Fs.open("blocks", std.sys.OpenHow.ReadWriteCreateNew)?
+        defer std.sys.Fs.close_quiet(move blocks)
+        let disk = Disk.new()
+        let out = std.bytes.Bytes.new()
+        assert disk.handle(blocks, [.Refused { cookie: 1, command: 4, error: .Invalid }], mut out)?
+            == .Some(Stop.CannotRecord { command: 4 })
+        assert disk.handle(blocks, [.End { why: .Disconnected }], mut out)? == .Some(Stop.Left)
+        assert disk.handle(blocks, [.End { why: .BadMagic }], mut out)? == .Some(Stop.Broken { why: .BadMagic })
+    }
+}

@@ -1,0 +1,139 @@
+namespace bleed_host
+
+/// How much to read at once, and how much may arrive before we answer.
+priv const READ_SIZE: u64 = 1048576
+priv const MAX_TOGETHER: u64 = 67108864
+
+/// A mistake in how the program was used, or a damaged recording.
+@derive(Eq, Show) pub struct Problem { message: str }
+
+priv const USAGE: str = "usage:
+  bleed_host serve SOCKET SIZE FOLDER
+      Serve one NBD client on a Unix socket and record it into FOLDER.
+      SIZE is in bytes and a multiple of 4096.
+  bleed_host image FOLDER EVENTS all|none FILE
+      Write the disk after a power cut that follows the first EVENTS events (or \"all\").
+      Keep all or none of the blocks that may or may not survive."
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Stdio, std.sys.Unix } {
+    try {
+        let command = arg(0)
+        if command == "serve" { serve(arg(1), arg(2), arg(3))? }
+        else if command == "image" { image(arg(1), arg(2), arg(3), arg(4))? }
+        else { fail Problem { message: USAGE } }
+        0
+    } catch {
+        Problem { message } => { std.sys.Stdio.eprintln(message); 2 }
+        std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("bleed_host: $path: $kind"); 1 }
+        std.Malformed { .. } => { std.sys.Stdio.eprintln("bleed_host: the recording isn't text"); 1 }
+        bleed_core.LogError.ReusedId { at } | bleed_core.LogError.NotStarted { at }
+        | bleed_core.LogError.EmptyWrite { at } | bleed_core.LogError.PastEndOfDisk { at } => {
+            std.sys.Stdio.eprintln("bleed_host: event $at makes no sense")
+            1
+        }
+    }
+}
+
+priv fn arg(i: u64) -> str needs { std.sys.Env } { std.sys.Env.arg(i) ?? "" }
+
+priv fn number(text: str, what: str) -> u64 fails { Problem } {
+    let n: Option<u64> = try std.num.parse_u64(text)
+    let .Some(value) = n else { fail Problem { message: "$what must be a number, not \"$text\"" } }
+    value
+}
+
+priv fn serve(socket: str, size_text: str, folder: str) -> ()
+    needs { std.sys.Fs, std.sys.Net, std.sys.Stdio, std.sys.Unix }
+    fails { Problem, std.sys.IoError, bleed_core.LogError }
+{
+    let size = number(size_text, "SIZE")?
+    if size == 0 || size % bleed_nbd.BLOCK_SIZE != 0 {
+        fail Problem { message: "SIZE must be a multiple of ${bleed_nbd.BLOCK_SIZE}" }
+    }
+    // `CreateNew` refuses to replace an earlier recording.
+    let events = std.sys.Fs.open("$folder/events.txt", std.sys.OpenHow.CreateNew)?
+    defer std.sys.Fs.close_quiet(move events)
+    let blocks = std.sys.Fs.open("$folder/blocks.bin", std.sys.OpenHow.ReadWriteCreateNew)?
+    defer std.sys.Fs.close_quiet(move blocks)
+    std.sys.Fs.write_all(events, "bleedtest 1 ${bleed_nbd.BLOCK_SIZE} $size\n")?
+
+    let listener = std.sys.Unix.listen(socket, 1)?
+    defer std.sys.Net.close_quiet(move listener)
+    let client = std.sys.Unix.accept(listener)?
+    defer std.sys.Net.close_quiet(move client)
+
+    let out = std.bytes.Bytes.new()
+    let session = bleed_nbd.Session.new(bleed_nbd.Export { name: "disk", size }, mut out)
+    std.sys.Net.send(client, out)?
+    let disk = Disk.new()
+    let input = std.bytes.Bytes.new()
+    let stop: Option<Stop> = .None
+    while stop is .None {
+        out.clear()
+        let items: Vec<bleed_nbd.Incoming> = []
+        let together: u64 = 0
+        let open = true
+        // Take everything that has arrived before answering any of it: see `Disk.handle`.
+        while open && (together == 0 || (together < MAX_TOGETHER && std.sys.Net.readable(client)? > 0)) {
+            input.clear()
+            let got = std.sys.Net.recv_upto(client, mut input, READ_SIZE)?
+            if got == 0 { open = false }
+            together += got
+            for item in move session.receive(input.view_of(), mut out) { items.push(move item) }
+        }
+        stop = disk.handle(blocks, items, mut out)?
+        if !open && stop is .None { stop = .Some(Stop.Left) }
+        let lines = disk.take_lines()
+        if !lines.is_empty() { std.sys.Fs.write_all(events, lines)? }
+        if out.len() > 0 && open { std.sys.Net.send(client, out)? }
+    }
+    if stop is .Some(why) {
+        if why != .Left { fail Problem { message: "recording stopped: $why" } }
+    }
+    std.sys.Stdio.write_out("recorded ${disk.events()} events\n")?
+}
+
+priv fn image(folder: str, events_text: str, keep_text: str, file: str) -> ()
+    needs { std.sys.Fs, std.sys.Stdio }
+    fails { Problem, std.sys.IoError, std.Malformed, bleed_core.LogError }
+{
+    if keep_text != "all" && keep_text != "none" { fail Problem { message: USAGE } }
+    let text = std.sys.Fs.read_text("$folder/events.txt")?
+    let lines = std.text.lines_views(text)
+    if lines.is_empty() { fail Problem { message: "the recording is empty" } }
+    let header = std.text.split(lines[0], " ")
+    if header.len() != 4 || header[0] != "bleedtest" || header[1] != "1" || header[2] != "4096" {
+        fail Problem { message: "this isn't a version 1 recording" }
+    }
+    let size = number(header[3], "the disk size")?
+    let log = bleed_core.Log.new()
+    for i in 1..lines.len() {
+        let .Some(event) = bleed_core.parse_event(lines[i]) else {
+            fail Problem { message: "line ${i + 1} of the recording isn't an event" }
+        }
+        log.append(move event)?
+    }
+
+    let n = log.len()
+    if events_text != "all" { n = number(events_text, "EVENTS")? }
+    if n > log.len() { fail Problem { message: "the recording has only ${log.len()} events" } }
+    let cut = log.cut(n)
+    let keep: Vec<bool> = []
+    for _ in 0..cut.optional() { keep.push(keep_text == "all") }
+
+    let blocks = std.sys.Fs.open("$folder/blocks.bin", std.sys.OpenHow.Read)?
+    defer std.sys.Fs.close_quiet(move blocks)
+    let target = std.sys.Fs.open(file, std.sys.OpenHow.ReadWriteCreateTrunc)?
+    defer std.sys.Fs.close_quiet(move target)
+    let block = std.bytes.Bytes.zeroed(bleed_nbd.BLOCK_SIZE)
+    // Writing the last block first gives the file its full size. The gaps read as zeros.
+    let _ = std.sys.Fs.write_at(target, size - bleed_nbd.BLOCK_SIZE, block)?
+    let changes = cut.disk(keep)
+    for change in changes {
+        block.clear()
+        let got = std.sys.Fs.read_at(blocks, change.content * bleed_nbd.BLOCK_SIZE, bleed_nbd.BLOCK_SIZE, mut block)?
+        if got != bleed_nbd.BLOCK_SIZE { fail Problem { message: "blocks.bin is too short" } }
+        let _ = std.sys.Fs.write_at(target, change.block * bleed_nbd.BLOCK_SIZE, block)?
+    }
+    std.sys.Stdio.write_out("$n events, ${changes.len()} changed blocks, ${cut.optional()} optional, ${cut.uncertain.len()} uncertain\n")?
+}
