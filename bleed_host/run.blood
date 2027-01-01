@@ -248,7 +248,7 @@ priv fn record(setup: Setup) -> ()
     ], RECORD_SECONDS)
     let ran = std.sys.run_batch([server, vm], 2)?
     let said = ran[1].stdout.clone()
-    if said.contains("RESULT recorded") && ran[0].status == std.sys.Exit.Code { code: 0 } { return }
+    if said.contains("RESULT recorded") && ran[0].status == (std.sys.Exit.Code { code: 0 }) { return }
 
     for line in bleed_recipe.parse_answer(said).log { say("              > $line")? }
     if said.contains("RESULT not-ready") { fail Problem { message: "The app didn't become ready, even on a new disk" } }

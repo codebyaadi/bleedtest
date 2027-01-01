@@ -1,6 +1,6 @@
 namespace bleed_core
 
-fn log_of(lines: [str]) -> Log {
+fn log_from(lines: [str]) -> Log {
     let log = Log.new()
     for line in lines {
         let .Some(event) = parse_event(line) else { panic("bad line: $line") }
@@ -11,12 +11,12 @@ fn log_of(lines: [str]) -> Log {
 }
 
 test "notes count once they are written" {
-    let log = log_of(["W 1 5 - 0", "W 2 100 - 1", "w 1", "w 2", "W 3 100 - 2", "w 3", "W 4 101 - 3"])
+    let log = log_from(["W 1 5 - 0", "W 2 100 - 1", "w 1", "w 2", "W 3 100 - 2", "w 3", "W 4 101 - 3"])
     assert log.notes(100) == [Note { content: 1, after: 4 }, Note { content: 2, after: 6 }]
 }
 
 test "one power cut after each flush that changed something" {
-    let log = log_of([
+    let log = log_from([
         "W 1 5 - 0", "w 1", "F 2", "f 2",       // before the test starts
         "W 3 6 - 1", "w 3", "F 4", "f 4",       // event 8
         "W 5 7 - 2", "w 5", "F 6", "W 7 8 - 3", "f 6", // event 13: 7 is safe, 8 isn't
@@ -35,14 +35,14 @@ test "one power cut after each flush that changed something" {
 }
 
 test "the final disk keeps everything except the notes" {
-    let log = log_of(["W 1 5 - 0", "w 1", "W 2 100 - 1", "w 2"])
+    let log = log_from(["W 1 5 - 0", "w 1", "W 2 100 - 1", "w 2"])
     assert log.point(4, 100, true).changes == [Change { block: 5, content: 0 }]
     assert log.point(4, 100, false).changes == []
 }
 
 test "overlapping writes make a point unclear, but not if they are notes" {
-    let clash = log_of(["W 1 5 - 0", "W 2 5 - 1", "w 1", "w 2", "F 3", "f 3"])
+    let clash = log_from(["W 1 5 - 0", "W 2 5 - 1", "w 1", "w 2", "F 3", "f 3"])
     assert clash.point(6, 100, false).unclear
-    let notes = log_of(["W 1 100 - 0", "W 2 100 - 1", "w 1", "w 2", "F 3", "f 3"])
+    let notes = log_from(["W 1 100 - 0", "W 2 100 - 1", "w 1", "w 2", "F 3", "f 3"])
     assert !notes.point(6, 100, false).unclear
 }
