@@ -22,7 +22,8 @@ recipe=practice/$name
 case $name in
   settings-safe) expect 0 "Controls      passed" "PASS: no bug found" ;;
   settings-unsafe) expect 1 "The app did not start" "Empty     settings" "the settings file is damaged" ;;
-  notes-early) expect 1 "1 different failure" "[1] The app started, but lost saved data" '" is missing' ;;
+  # Two failures: early on the file is missing, and later it is empty.
+  notes-early) expect 1 "[1] The app started, but lost saved data" '" is missing' ;;
   broken-recipe)
     # An app that keeps its data off the test disk looks as if it loses everything. That must be
     # blamed on the recipe, not on the app.

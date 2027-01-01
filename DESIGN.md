@@ -21,7 +21,7 @@
 Bleedtest runs an app in a small virtual machine and records everything it writes to a virtual disk. It then works out what the disk could contain if the power had failed at different moments. It restarts the app from each of those disks and reports any that lost data or stopped the app from starting.
 
 ```text
-$ bleedtest run valkey.recipe.toml
+$ bleedtest run recipes/valkey out
 
 Recorded      1 run, XFS
 Tested        412 power cuts, 57 different outcomes
@@ -231,34 +231,34 @@ If a control fails, the **recipe** is broken. Bleedtest stops and says so.
 
 ### Confirming a failure
 
-Every failure is run three more times from a fresh copy. It is reported as a bug only if it fails every time. Otherwise it is listed as "unstable".
+Failures that end the same way and leave the same files empty are grouped. The first example of each group is run three more times from a fresh copy. It is reported as a bug only if it fails every time. Otherwise it is listed as "unstable".
 
 ## 9. Recipe format
 
+A recipe is a folder with a `recipe.toml` and any files the app and its tests need. In the VM the folder is `/recipe`, and the app must keep all its data in `/data`.
+
 ```toml
-name = "valkey-cluster"
+name = "settings-safe"
 filesystem = "xfs"          # or "ext4"
-disk_mb = 512
+disk_mb = 512               # can be left out, like memory_mb
 memory_mb = 256
 
 [app]
-image  = "images/valkey"    # prepared system image
-start  = "valkey-server --dir /data --cluster-enabled yes --appendonly yes"
-ready  = "valkey-cli ping"
+start = "sh app.sh"         # must keep running, not move to the background
+ready = "test -e /tmp/ready"
 ready_timeout_s = 10
 
 [test]
-workload = "/recipe/workload.sh"   # prints lines such as: ACK identity <id>
-verify   = "/recipe/verify.sh"     # receives the acknowledged lines on stdin
+workload = "sh workload.sh" # runs `ack TEXT` each time the app says something is saved
+verify = "sh verify.sh"     # receives those TEXT lines on stdin; can be left out
 
 [record]
-latency_ms = 0
-commit_pressure = false
-
-[search]
-seed = 1
-max_states = 2000
+commit_pressure = true
 ```
+
+Unknown settings are refused, so a typing mistake can't go unnoticed. Still to come: `latency_ms`, a seed and a limit for the search, and system images for apps that need more than the recipe's own files.
+
+**How `ack` works:** it writes its text straight to a reserved block after the filesystem. The text therefore lands in the recording in exact order with the app's own writes, with no second channel to keep in step. It doesn't flush anything, and the app's filesystem never sees it. The same blocks tell a checker VM which state it has and what was promised.
 
 `verify` exits with `0` for good, `1` for data loss, and anything else for "the checker itself broke". That last case is never reported as an app bug.
 
@@ -326,10 +326,11 @@ out/
 |---|---|---|
 | `bleed_core` | Event log, power-cut rules, state choice, hashing, shrinking | None (`caps: []`) |
 | `bleed_nbd` | NBD messages, as pure encode/decode | None (`caps: []`) |
-| `bleed_report` | JSON and HTML | None (`caps: []`) |
-| `bleed_host` | Sockets, files, QEMU processes | Files, network, processes, clock |
-| `bleed_agent` | Small program inside the VM | Files, processes, standard I/O |
-| `bleed_cli` | Command line | Wires everything together |
+| `bleed_recipe` | Recipes, files for the VM, and what the VM answers | None (`caps: []`) |
+| `bleed_report` (later) | JSON and HTML | None (`caps: []`) |
+| `bleed_host` | The `bleedtest` command: sockets, files, QEMU processes | Files, network, processes |
+
+The program inside the VM is a shell script for now (`system/init`).
 
 The important logic has **no access to the outside world**. The compiler enforces this through package capabilities, so it can be tested quickly and repeatably.
 
@@ -377,7 +378,7 @@ These limits keep VM jobs well within a GitHub runner, and leave open the option
 | Item | Limit |
 |---|---|
 | Recording VM | 256–512 MB |
-| Checker VMs | 1 by default, 2 at most |
+| Checker VMs | 4 at once, 256 MB each by default |
 | Disk server | 256 MB, with write data kept on disk |
 | Recording size | 1 GB, then stop with a clear message |
 
@@ -444,6 +445,17 @@ The one good state came before the first unsynced save reached the disk. The fix
 - Recipes, control tests, all four tiers, duplicate removal, reusable checker VMs, JSON output.
 
 **Pass:** every practice app gives its expected result, and SQLite passes in a mode documented as durable.
+
+**Done so far (1 January 2027):** `bleedtest run` with recipes, the control tests, tier 1 and repeated failures. Each state still gets its own VM. Results on GitHub:
+
+| Practice app | Power cuts | Failed | Result |
+|---|---|---|---|
+| `settings-safe` (XFS) | 94 | 0 | Pass, as expected |
+| `settings-unsafe` (XFS) | 62 | 58 | Bug found, as expected |
+| `notes-early` (ext4) | 62 | 58 | Bug found, as expected |
+| A recipe that keeps data in the wrong place | – | – | Recipe blamed, as expected |
+
+**Still to do:** tiers 2 to 4, removing duplicates by recovered files, reusable checker VMs, JSON output, the other practice apps, and SQLite.
 
 ### M4: Explain the failure
 - Shrinking, block-to-file mapping, HTML timeline, replay.
