@@ -1,0 +1,26 @@
+#!/bin/busybox sh
+# The first program in the test VM. The kernel passes TASK=record or TASK=check as a variable.
+/bin/busybox --install -s /bin
+export PATH=/bin
+mount -t devtmpfs dev /dev
+mount -t proc proc /proc
+mount -t sysfs sys /sys
+exec < /dev/null > /dev/ttyS0 2>&1
+echo
+ip link set lo up
+for module in /modules/*.ko; do insmod "$module"; done
+
+finish() { echo "$1"; poweroff -f; sleep 60; }
+cli() { valkey-cli -p 7200 "$@" 2>/dev/null | tr -d '\r'; }
+start_valkey() {
+  valkey-server --port 7200 --dir /data --cluster-enabled yes --appendonly yes \
+    --logfile /tmp/valkey.log &
+  server=$!
+  for _ in $(seq 100); do
+    [ "$(cli ping)" = PONG ] && return 0
+    kill -0 $server 2>/dev/null || return 1
+    sleep 0.05
+  done
+  return 1
+}
+. "/$TASK.sh"

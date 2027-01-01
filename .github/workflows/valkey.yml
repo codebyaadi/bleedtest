@@ -1,0 +1,54 @@
+# Milestone M2 (see DESIGN.md): find a real, known bug in Valkey, and see its fix pass.
+name: Valkey bug
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - bleed_*/**
+      - tests/valkey/**
+      - tests/get-kernel.sh
+      - workspace.blood
+      - .github/workflows/valkey.yml
+      - .github/actions/install-blood/**
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  valkey:
+    name: Valkey
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/install-blood
+      - name: Build the disk server
+        run: blood build bleed_host.main --release -o "$RUNNER_TEMP/bleed_host"
+      - name: Install QEMU and get a kernel
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends \
+            qemu-system-x86 busybox-static cpio xfsprogs zstd kmod
+          bash tests/get-kernel.sh "$RUNNER_TEMP/kernel"
+          sudo chmod 666 /dev/kvm
+      - name: Build Valkey, with and without the fix
+        run: time bash tests/valkey/build.sh "$RUNNER_TEMP/valkey"
+      - name: Follow the bug report's own steps, without Bleedtest
+        run: |
+          sudo bash tests/valkey/reference.sh "$RUNNER_TEMP/valkey/original" lost 7201 & a=$!
+          sudo bash tests/valkey/reference.sh "$RUNNER_TEMP/valkey/fixed" safe 7202 & b=$!
+          wait "$a"
+          wait "$b"
+      - name: Find the bug with Bleedtest
+        if: ${{ !cancelled() }}
+        run: time bash tests/valkey/vm.sh "$RUNNER_TEMP/bleed_host" "$RUNNER_TEMP/kernel" "$RUNNER_TEMP/valkey/original" lost
+      - name: See the fixed version pass
+        if: ${{ !cancelled() }}
+        run: time bash tests/valkey/vm.sh "$RUNNER_TEMP/bleed_host" "$RUNNER_TEMP/kernel" "$RUNNER_TEMP/valkey/fixed" safe
