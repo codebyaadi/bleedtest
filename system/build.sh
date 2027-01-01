@@ -23,5 +23,7 @@ add "$(command -v mkfs.xfs || echo /sbin/mkfs.xfs)" mkfs.xfs
 # BusyBox has its own, smaller `mke2fs`, so this one needs another name.
 add "$(command -v mke2fs || echo /sbin/mke2fs)" make-ext4
 cp /etc/mke2fs.conf root/etc/
+# Ubuntu's BusyBox has no `fsync`. The full `sync` does the same when it is given files or folders.
+add "$(command -v sync)" fsync
 (cd root && find . | cpio --quiet -o -H newc) > base.cpio
 rm -r root kernel

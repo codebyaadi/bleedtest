@@ -33,6 +33,8 @@ jobs:
         run: blood build bleed_host.main --release -o "$RUNNER_TEMP/bleed_host"
       - name: Install QEMU and get a kernel
         run: |
+          # Give up on a stuck download and try again.
+          echo 'Acquire::Retries "3"; Acquire::http::Timeout "15";' | sudo tee /etc/apt/apt.conf.d/99-bleedtest > /dev/null
           sudo apt-get update -q
           sudo apt-get install -y -q --no-install-recommends \
             qemu-system-x86 busybox-static cpio xfsprogs zstd kmod

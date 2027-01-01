@@ -30,4 +30,21 @@ mutant "a full recording carries on" \
   'if disk.next_content + count > MAX_BLOCKS {' \
   'if false {'
 
+file=run.blood
+mutant "later promises count too early" \
+  'if ack.after <= events {' \
+  'if true {'
+mutant "different failures are merged" \
+  'bugs[i].verdict == answer.verdict && bugs[i].empty == empty' \
+  'bugs[i].empty == empty'
+mutant "files that are always empty are reported" \
+  'if !normal { empty.push(file.clone()) }' \
+  'empty.push(file.clone())'
+mutant "one repeat is enough" \
+  'if answer.verdict != verdict { return false }' \
+  'if answer.verdict == verdict { return true }'
+mutant "an answer about another disk counts" \
+  'answer.verdict != .NoAnswer && answer.state == .Some(pick)' \
+  'answer.verdict != .NoAnswer'
+
 finish

@@ -48,6 +48,7 @@ record() {
   NOTE_KIND=MARK ack begin || finish no-filesystem
   start_app || { logs /tmp/app.log; finish not-ready; }
   if [ "$COMMIT_PRESSURE" = 1 ]; then
+    echo x > /disk/pressure && fsync /disk/pressure || finish no-filesystem
     # Flushes a file that isn't the app's, as other programs on a real computer would.
     while :; do echo x > /disk/pressure; fsync /disk/pressure; sleep 0.1; done &
     pressure=$!

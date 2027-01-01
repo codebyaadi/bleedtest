@@ -19,8 +19,13 @@ test "failures that look the same are one bug" {
     add_bug(mut bugs, 30, answer(.Lost, ["x"]), control)
     add_bug(mut bugs, 40, answer(.Lost, []), control)
     assert bugs.len() == 3
-    assert bugs[0].count == 2 && bugs[0].events == 10 && bugs[0].empty == ["x"]
+    assert bugs[0].count == 2 && bugs[0].first == 10 && bugs[0].empty == ["x"]
     assert bugs[1].count == 1 && bugs[1].verdict == .Lost
+}
+
+test "a failure must repeat every time" {
+    assert steady(.Lost, [answer(.Lost, []), answer(.Lost, [])])
+    assert !steady(.Lost, [answer(.Lost, []), answer(.Good, [])])
 }
 
 test "an answer about another disk is not an answer" {

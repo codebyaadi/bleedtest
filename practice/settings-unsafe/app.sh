@@ -6,8 +6,8 @@ if [ -e $file ]; then
 fi
 
 save() {
-  echo "value=$1" > $file.tmp
-  mv $file.tmp $file
+  echo "value=$1" > $file.tmp || exit 1
+  mv $file.tmp $file || exit 1
 }
 
 mkfifo /tmp/requests /tmp/replies

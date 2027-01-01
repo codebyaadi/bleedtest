@@ -6,10 +6,10 @@ if [ -e $file ]; then
 fi
 
 save() {
-  echo "value=$1" > $file.tmp
-  fsync $file.tmp
-  mv $file.tmp $file
-  fsync /data
+  echo "value=$1" > $file.tmp || exit 1
+  fsync $file.tmp || exit 1
+  mv $file.tmp $file || exit 1
+  fsync /data || exit 1
 }
 
 mkfifo /tmp/requests /tmp/replies

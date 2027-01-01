@@ -4,7 +4,7 @@ namespace bleed_host
 priv const RESERVED: u64 = 256
 /// How many virtual machines check disks at the same time.
 priv const CHECKERS: u64 = 4
-/// How often a failure is repeated before it is called a bug.
+/// How often an example of each failure is repeated before it is called a bug.
 priv const REPEATS: u64 = 3
 /// How long the recording, and one check after the app's own time limit, may take.
 priv const RECORD_SECONDS: u64 = 180
@@ -19,8 +19,8 @@ priv struct State { events: u64, changes: Vec<bleed_core.Change>, acks: Vec<str>
 
 priv struct Ack { text: str, after: u64 }
 
-/// Failures that look the same.
-priv struct Bug { verdict: bleed_recipe.Verdict, empty: Vec<str>, log: Vec<str>, events: u64, count: u64 }
+/// Failures that look the same. `first` is the first state that failed this way.
+@derive(Clone) priv struct Bug { verdict: bleed_recipe.Verdict, empty: Vec<str>, log: Vec<str>, first: u64, count: u64 }
 
 /// Tests an app. Returns whether it has a bug.
 pub fn run(folder: str, out: str, system: str) -> bool
@@ -82,31 +82,30 @@ pub fn run(folder: str, out: str, system: str) -> bool
     for i in 0..states.len() { all.push(i) }
     let answers = check_all(setup, blocks, states, all)?
 
-    // Repeat every failure. Only one that happens each time is a bug.
-    let again: Vec<u64> = []
+    let found: Vec<Bug> = []
     for i in 0..states.len() {
         if answers[i].verdict == .CheckerBroke {
             for line in answers[i].log { say("              > $line")? }
             fail Problem { message: "The recipe's verify command broke after event ${states[i].events}" }
         }
         if answers[i].verdict != .Good {
-            for _ in 0..REPEATS { again.push(i) }
+            add_bug(mut found, i, answers[i], controls[0])
         }
+    }
+    // Repeat one example of each failure. Only one that happens every time is a bug.
+    let again: Vec<u64> = []
+    for bug in found {
+        for _ in 0..REPEATS { again.push(bug.first) }
     }
     let repeated = check_all(setup, blocks, states, again)?
     let bugs: Vec<Bug> = []
     let unstable: u64 = 0
     let failed: u64 = 0
-    for k in 0..again.len() / REPEATS {
-        let i = again[k * REPEATS]
-        let steady = true
-        for j in 0..REPEATS {
-            if repeated[k * REPEATS + j].verdict != answers[i].verdict { steady = false }
-        }
-        if steady {
-            failed += 1
-            add_bug(mut bugs, states[i].events, answers[i], controls[0])
-        } else { unstable += 1 }
+    for k in 0..found.len() {
+        if steady(found[k].verdict, repeated[k * REPEATS..(k + 1) * REPEATS]) {
+            failed += found[k].count
+            bugs.push(found[k].clone())
+        } else { unstable += found[k].count }
     }
 
     say("Tested        ${states.len()} power cuts, each losing everything that wasn't protected")?
@@ -116,11 +115,13 @@ pub fn run(folder: str, out: str, system: str) -> bool
         say("Result        PASS: no bug found")?
         return false
     }
-    say("Result        FAIL: $failed of ${states.len()} power cuts, ${bugs.len()} different failures")?
+    let failures = "failures"
+    if bugs.len() == 1 { failures = "failure" }
+    say("Result        FAIL: $failed of ${states.len()} power cuts, ${bugs.len()} different $failures")?
     for n in 0..bugs.len() {
         say("")?
         say("[${n + 1}] ${bugs[n].verdict.sentence()}")?
-        say("    Seen      in ${bugs[n].count} power cuts, first after disk event ${bugs[n].events}")?
+        say("    Seen      in ${bugs[n].count} power cuts, first after disk event ${states[bugs[n].first].events}")?
         for file in bugs[n].empty { say("    Empty     $file (it wasn't empty after a clean stop)")? }
         for line in bugs[n].log { say("    Output    $line")? }
     }
@@ -141,7 +142,7 @@ pub fn said_by(acks: [Ack], events: u64) -> Vec<str> {
 }
 
 /// Groups failures that end the same way and leave the same files empty.
-pub fn add_bug(mut bugs: Vec<Bug>, events: u64, answer: bleed_recipe.Answer, control: bleed_recipe.Answer) {
+pub fn add_bug(mut bugs: Vec<Bug>, state: u64, answer: bleed_recipe.Answer, control: bleed_recipe.Answer) {
     let empty: Vec<str> = []
     for file in answer.empty {
         let normal = false
@@ -156,7 +157,15 @@ pub fn add_bug(mut bugs: Vec<Bug>, events: u64, answer: bleed_recipe.Answer, con
             return
         }
     }
-    bugs.push(Bug { verdict: answer.verdict, empty, log: answer.log.clone(), events, count: 1 })
+    bugs.push(Bug { verdict: answer.verdict, empty, log: answer.log.clone(), first: state, count: 1 })
+}
+
+/// Whether every repeat ended the same way as before.
+pub fn steady(verdict: bleed_recipe.Verdict, repeats: [bleed_recipe.Answer]) -> bool {
+    for answer in repeats {
+        if answer.verdict != verdict { return false }
+    }
+    true
 }
 
 priv fn read_note(blocks: std.os.Fd, content: u64) -> str needs { std.sys.Fs } fails { std.sys.IoError } {

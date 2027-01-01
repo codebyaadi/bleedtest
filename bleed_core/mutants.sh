@@ -29,4 +29,33 @@ mutant "the earlier write to a block wins" \
 mutant "protected blocks can be lost" \
   'let kept = unit.required' 'let kept = false'
 
+file=search.blood
+mutant "notes count before they are written" \
+  'after: i + 1 })' \
+  'after: i })'
+mutant "notes end up on the app's disk" \
+  'changes.retain { c => c.block < reserved }' \
+  ''
+mutant "power cuts before the test count" \
+  'for i in from..to {' \
+  'for i in 0..to {'
+mutant "power cuts after the test count" \
+  'for i in from..to {' \
+  'for i in from..log.len() {'
+mutant "repeated disks are tested again" \
+  'same = last.changes == point.changes' \
+  ''
+mutant "new promises on the same disk are skipped" \
+  'note.after <= point.events { same = false }' \
+  'note.after <= point.events { same = same }'
+mutant "the power is cut just before the flush" \
+  'log.point(i + 1, reserved, false)' \
+  'log.point(i, reserved, false)'
+mutant "unprotected blocks survive" \
+  'log.point(i + 1, reserved, false)' \
+  'log.point(i + 1, reserved, true)'
+mutant "overlapping notes make a point unclear" \
+  'if block < reserved { unclear = true }' \
+  'unclear = true'
+
 finish
