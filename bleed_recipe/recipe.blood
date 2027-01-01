@@ -1,0 +1,126 @@
+namespace bleed_recipe
+
+@derive(Copy, Eq, Show) pub enum Filesystem { Xfs, Ext4 }
+
+/// What to test, read from a `recipe.toml`.
+@derive(Eq, Show) pub struct Recipe {
+    name: str,
+    filesystem: Filesystem,
+    disk_mb: u64,
+    memory_mb: u64,
+    /// Shell commands, all run in the recipe's folder. `start` must keep running.
+    start: str,
+    ready: str,
+    ready_timeout_s: u64,
+    workload: str,
+    /// Empty if the recipe has none.
+    verify: str,
+    commit_pressure: bool,
+}
+
+/// What is wrong with a recipe, for the person who wrote it.
+@derive(Eq, Show) pub struct BadRecipe { message: str }
+
+priv enum Value { Text { text: str }, Number { n: u64 }, Flag { on: bool } }
+
+/// Reads the part of TOML that recipes need: sections, comments, and one-line text, whole numbers
+/// and `true` or `false`. Anything else is refused, so that a typing mistake can't be missed.
+pub fn parse_recipe(text: str) -> Recipe fails { BadRecipe } {
+    let r = Recipe {
+        name: "", filesystem: .Xfs, disk_mb: 512, memory_mb: 256, start: "", ready: "",
+        ready_timeout_s: 10, workload: "", verify: "", commit_pressure: false,
+    }
+    let section = ""
+    let seen: Vec<str> = []
+    let at: u64 = 0
+    for raw in std.text.split(text, "\n") {
+        at += 1
+        let line = raw.trim()
+        if line.is_empty() || line.starts_with("#") { continue }
+        if line.starts_with("[") {
+            if !line.ends_with("]") { fail BadRecipe { message: "line $at: a section looks like [app]" } }
+            section = line[1..line.len() - 1].trim()
+            continue
+        }
+        let equals: Option<u64> = try std.text.find(line, "=")
+        let .Some(split) = equals else { fail BadRecipe { message: "line $at: expected a setting, such as name = \"my app\"" } }
+        let key = line[0..split].trim()
+        if !section.is_empty() { key = "$section.$key" }
+        let .Some(value) = parse_value(line[split + 1..].trim()) else {
+            fail BadRecipe { message: "line $at: $key needs \"text\", a whole number, true or false" }
+        }
+        for other in seen {
+            if other == key { fail BadRecipe { message: "line $at: $key is set twice" } }
+        }
+        seen.push(key.clone())
+        if key == "name" { r.name = text_of(value, at, key)? }
+        else if key == "filesystem" {
+            let kind = text_of(value, at, key)?
+            if kind == "xfs" { r.filesystem = .Xfs }
+            else if kind == "ext4" { r.filesystem = .Ext4 }
+            else { fail BadRecipe { message: "line $at: filesystem must be \"xfs\" or \"ext4\"" } }
+        }
+        else if key == "disk_mb" { r.disk_mb = number_of(value, at, key, 320, 4096)? }
+        else if key == "memory_mb" { r.memory_mb = number_of(value, at, key, 128, 2048)? }
+        else if key == "app.start" { r.start = text_of(value, at, key)? }
+        else if key == "app.ready" { r.ready = text_of(value, at, key)? }
+        else if key == "app.ready_timeout_s" { r.ready_timeout_s = number_of(value, at, key, 1, 60)? }
+        else if key == "test.workload" { r.workload = text_of(value, at, key)? }
+        else if key == "test.verify" { r.verify = text_of(value, at, key)? }
+        else if key == "record.commit_pressure" {
+            let .Flag { on } = value else { fail BadRecipe { message: "line $at: $key must be true or false" } }
+            r.commit_pressure = on
+        }
+        else { fail BadRecipe { message: "line $at: unknown setting $key" } }
+    }
+    if r.name.is_empty() { fail missing("name") }
+    if r.start.is_empty() { fail missing("start, in [app]") }
+    if r.ready.is_empty() { fail missing("ready, in [app]") }
+    if r.workload.is_empty() { fail missing("workload, in [test]") }
+    r
+}
+
+priv fn missing(what: str) -> BadRecipe { BadRecipe { message: "the recipe needs $what" } }
+
+priv fn text_of(value: Value, at: u64, key: str) -> str fails { BadRecipe } {
+    let .Text { text } = value else { fail BadRecipe { message: "line $at: $key must be \"text\"" } }
+    if text.is_empty() { fail BadRecipe { message: "line $at: $key is empty" } }
+    text.clone()
+}
+
+priv fn number_of(value: Value, at: u64, key: str, least: u64, most: u64) -> u64 fails { BadRecipe } {
+    let .Number { n } = value else { fail BadRecipe { message: "line $at: $key must be a whole number" } }
+    if n < least || n > most { fail BadRecipe { message: "line $at: $key must be from $least to $most" } }
+    n
+}
+
+priv fn parse_value(text: str) -> Option<Value> {
+    if !text.starts_with("\"") {
+        let word = std.text.split(text, "#")[0].trim()
+        if word == "true" { return Option.Some(Value.Flag { on: true }) }
+        if word == "false" { return Option.Some(Value.Flag { on: false }) }
+        let n: Option<u64> = try std.num.parse_u64(word)
+        let .Some(number) = n else { return .None }
+        return Option.Some(Value.Number { n: number })
+    }
+    let out = ""
+    let rest = ""
+    let escaped = false
+    let closed = false
+    for c in text[1..].chars() {
+        if closed { rest.push_char(c) }
+        else if escaped {
+            if c == 'n' { out.push("\n") }
+            else if c == 't' { out.push("\t") }
+            else if c == '"' || c == '\\' { out.push_char(c) }
+            else { return .None }
+            escaped = false
+        }
+        else if c == '\\' { escaped = true }
+        else if c == '"' { closed = true }
+        else { out.push_char(c) }
+    }
+    let after = rest.trim()
+    if !closed || (!after.is_empty() && !after.starts_with("#")) { return .None }
+    Option.Some(Value.Text { text: out })
+}

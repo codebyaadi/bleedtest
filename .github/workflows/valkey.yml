@@ -7,7 +7,7 @@ on:
     paths:
       - bleed_*/**
       - tests/valkey/**
-      - tests/get-kernel.sh
+      - system/get-kernel.sh
       - workspace.blood
       - .github/workflows/valkey.yml
       - .github/actions/install-blood/**
@@ -36,7 +36,7 @@ jobs:
           sudo apt-get update -q
           sudo apt-get install -y -q --no-install-recommends \
             qemu-system-x86 busybox-static cpio xfsprogs zstd kmod
-          bash tests/get-kernel.sh "$RUNNER_TEMP/kernel"
+          bash system/get-kernel.sh "$RUNNER_TEMP/kernel"
           sudo chmod 666 /dev/kvm
       - name: Build Valkey, with and without the fix
         run: time bash tests/valkey/build.sh "$RUNNER_TEMP/valkey"

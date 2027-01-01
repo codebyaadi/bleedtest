@@ -1,0 +1,86 @@
+#!/bin/busybox sh
+# The first program in Bleedtest's virtual machine. The kernel passes TASK=record or TASK=check as a
+# variable. Answers go to the second serial port, one per line, away from the kernel's messages.
+/bin/busybox --install -s /bin
+export PATH=/bin HOME=/tmp
+mount -t devtmpfs dev /dev
+mount -t proc proc /proc
+mount -t sysfs sys /sys
+exec < /dev/null > /dev/ttyS0 2>&1
+ip link set lo up
+for module in /modules/*.ko; do insmod "$module"; done
+. /bleedtest/settings
+cd /recipe
+
+say() { echo "$*" > /dev/ttyS1; }
+finish() { say "RESULT $1"; poweroff -f; sleep 60; }
+# logs FILE: passes on its last few lines.
+logs() { tail -n 5 "$1" 2>/dev/null | cut -c1-300 | while read -r line; do say "LOG $line"; done; }
+mount_disk() { mount -t "$FILESYSTEM" /dev/vda /disk; }
+
+start_app() {
+  # In its own process group, so that everything it starts can be stopped with it.
+  setsid sh /bleedtest/start > /tmp/app.log 2>&1 &
+  app=$!
+  deadline=$(($(date +%s) + READY_SECONDS))
+  while :; do
+    timeout 5 sh /bleedtest/ready > /dev/null 2>&1 && return 0
+    kill -0 $app 2>/dev/null || return 1
+    [ "$(date +%s)" -lt "$deadline" ] || return 1
+    sleep 0.05
+  done
+}
+
+stop_app() {
+  kill -TERM -$app 2>/dev/null
+  for _ in $(seq 100); do kill -0 -$app 2>/dev/null || return 0; sleep 0.1; done
+  kill -KILL -$app 2>/dev/null
+  sleep 0.2
+}
+
+record() {
+  case $FILESYSTEM in
+    xfs) mkfs.xfs -q -K -d size=$((FS_BLOCKS * 4096)) /dev/vda ;;
+    ext4) make-ext4 -q -t ext4 -b 4096 -E nodiscard,lazy_itable_init=0,lazy_journal_init=0 /dev/vda "$FS_BLOCKS" ;;
+  esac || finish no-filesystem
+  mount_disk && mkdir /disk/data && mount --bind /disk/data /data || finish no-filesystem
+  sync
+  NOTE_KIND=MARK ack begin || finish no-filesystem
+  start_app || { logs /tmp/app.log; finish not-ready; }
+  if [ "$COMMIT_PRESSURE" = 1 ]; then
+    # Flushes a file that isn't the app's, as other programs on a real computer would.
+    while :; do echo x > /disk/pressure; fsync /disk/pressure; sleep 0.1; done &
+    pressure=$!
+  fi
+  sh /bleedtest/workload > /tmp/workload.log 2>&1 || { logs /tmp/workload.log; finish workload-failed; }
+  kill -0 $app 2>/dev/null || { logs /tmp/app.log; finish died; }
+  sleep 1
+  NOTE_KIND=MARK ack end || finish no-filesystem
+  if [ -n "$pressure" ]; then kill "$pressure"; wait "$pressure"; fi
+  stop_app
+  umount /data && umount /disk || finish busy
+  finish recorded
+}
+
+check() {
+  # Bleedtest leaves the state's number and the saved messages in the reserved blocks.
+  dd if=/dev/vda bs=4096 skip="$FS_BLOCKS" 2>/dev/null | tr -d '\000' > /tmp/reserved
+  say "$(head -n 1 /tmp/reserved)"
+  tail -n +2 /tmp/reserved > /tmp/acks
+  mount_disk && mount --bind /disk/data /data || finish no-mount
+  (cd /data && find . -type f -size 0) | sed 's|^\./||' | sort | while read -r file; do say "EMPTY $file"; done
+  start_app || { logs /tmp/app.log; finish not-ready; }
+  sleep 1
+  kill -0 $app 2>/dev/null || { logs /tmp/app.log; finish died; }
+  if [ -f /bleedtest/verify ]; then
+    sh /bleedtest/verify < /tmp/acks > /tmp/verify.log 2>&1
+    case $? in
+      0) ;;
+      1) logs /tmp/verify.log; finish lost ;;
+      *) logs /tmp/verify.log; finish checker-broke ;;
+    esac
+  fi
+  finish good
+}
+
+"$TASK"

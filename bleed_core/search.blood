@@ -1,0 +1,74 @@
+namespace bleed_core
+
+/// A message that the virtual machine wrote to the reserved blocks, which come after the filesystem.
+@derive(Copy, Eq, Show) pub struct Note {
+    content: u64,
+    /// How many events there were once it was written. It counts from then on.
+    after: u64,
+}
+
+/// A moment to cut the power, and the disk that is left if everything unprotected is lost.
+@derive(Eq, Show) pub struct Point {
+    events: u64,
+    /// Without the reserved blocks, which don't belong to the app.
+    changes: Vec<Change>,
+    /// The disk depends on two writes that overlapped, so nobody can say what it holds.
+    unclear: bool,
+}
+
+/// Every message in the blocks from `reserved` on, in the order they were written.
+pub fn Log.notes(log: Log, reserved: u64) -> Vec<Note> {
+    let contents: Map<u64, u64> = Map.new()
+    let notes: Vec<Note> = []
+    for i in 0..log.len() {
+        match log.events[i] {
+            .WriteStart { id, block, contents: written, .. } => {
+                if block >= reserved { contents.insert(id, written[0]) }
+            }
+            .WriteDone { id } => {
+                if contents.contains(id) { notes.push(Note { content: contents.get(id) ?? 0, after: i + 1 }) }
+            }
+            _ => {}
+        }
+    }
+    notes
+}
+
+/// The disk after the first `n` events. `keep` says whether the optional blocks survive.
+pub fn Log.point(log: Log, n: u64, reserved: u64, keep: bool) -> Point requires n <= log.len() {
+    let cut = log.cut(n)
+    let choices: Vec<bool> = []
+    for _ in 0..cut.optional() { choices.push(keep) }
+    let changes = cut.disk(choices)
+    changes.retain { c => c.block < reserved }
+    let unclear = false
+    for block in cut.uncertain {
+        if block < reserved { unclear = true }
+    }
+    Point { events: n, changes, unclear }
+}
+
+/// Tier 1 in DESIGN.md, section 7: cut the power just after each flush that finished after the
+/// first `from` events and before event `to`, and lose everything unprotected.
+///
+/// A flush that changed nothing since the last point is skipped, unless the app said in between that
+/// something was saved.
+pub fn Log.flush_points(log: Log, reserved: u64, from: u64, to: u64) -> Vec<Point> requires to <= log.len() {
+    let notes = log.notes(reserved)
+    let points: Vec<Point> = []
+    for i in from..to {
+        if log.events[i] is .FlushDone { .. } {
+            let point = log.point(i + 1, reserved, false)
+            let same = false
+            if points.len() > 0 {
+                let last = points[points.len() - 1]
+                same = last.changes == point.changes
+                for note in notes {
+                    if note.after > last.events && note.after <= point.events { same = false }
+                }
+            }
+            if !same { points.push(move point) }
+        }
+    }
+    points
+}

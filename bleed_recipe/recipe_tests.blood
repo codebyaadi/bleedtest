@@ -1,0 +1,84 @@
+namespace bleed_recipe
+
+fn small() -> str {
+    "name = \"a\"\n[app]\nstart = \"s\"\nready = \"r\"\n[test]\nworkload = \"w\"\n"
+}
+
+fn problem(text: str) -> str {
+    try { let _ = parse_recipe(text)?; "none" } catch { BadRecipe { message } => message }
+}
+
+test "a full recipe" {
+    let text = "# A comment\r\nname = \"my app\" # why\nfilesystem = \"ext4\"\ndisk_mb = 400\nmemory_mb = 128\n\n[app]\nstart = \"run \\\"x\\\" # not a comment\"\nready = \"r\"\nready_timeout_s = 3\n[test]\nworkload = \"a\\nb\"\nverify = \"v\"\n[record]\ncommit_pressure = true\n"
+    assert parse_recipe(text)? == Recipe {
+        name: "my app", filesystem: .Ext4, disk_mb: 400, memory_mb: 128, start: "run \"x\" # not a comment",
+        ready: "r", ready_timeout_s: 3, workload: "a\nb", verify: "v", commit_pressure: true,
+    }
+}
+
+test "settings that can be left out" {
+    let r = parse_recipe(small())?
+    assert r.filesystem == .Xfs && r.disk_mb == 512 && r.memory_mb == 256
+    assert r.ready_timeout_s == 10 && r.verify == "" && !r.commit_pressure
+}
+
+test "mistakes are explained" {
+    assert problem("") == "the recipe needs name"
+    assert problem("name = \"a\"") == "the recipe needs start, in [app]"
+    assert problem("name") == "line 1: expected a setting, such as name = \"my app\""
+    assert problem("[app") == "line 1: a section looks like [app]"
+    assert problem("\nname = a") == "line 2: name needs \"text\", a whole number, true or false"
+    assert problem("name = \"a\" b") == "line 1: name needs \"text\", a whole number, true or false"
+    assert problem("name = \"a") == "line 1: name needs \"text\", a whole number, true or false"
+    assert problem("name = 1") == "line 1: name must be \"text\""
+    assert problem("name = \"\"") == "line 1: name is empty"
+    assert problem("name = \"a\"\nname = \"b\"") == "line 2: name is set twice"
+    assert problem("filesystem = \"ntfs\"") == "line 1: filesystem must be \"xfs\" or \"ext4\""
+    assert problem("disk_mb = 1") == "line 1: disk_mb must be from 320 to 4096"
+    assert problem("disk_mb = \"x\"") == "line 1: disk_mb must be a whole number"
+    assert problem("[record]\nlatency_ms = 5") == "line 2: unknown setting record.latency_ms"
+    assert problem("[record]\ncommit_pressure = 1") == "line 2: record.commit_pressure must be true or false"
+}
+
+test "random recipes never crash the reader" (seed: u64, mut t: std.Tape) {
+    let parts: Vec<str> = ["name", "=", " ", "\"", "\\", "\n", "[", "]", "app", "#", "1", "é", "true", "start", "-"]
+    let text = ""
+    for _ in 0..t.pick(30) { text.push(parts[t.pick(15)]) }
+    let _ = problem(text)
+    // A valid recipe followed by a comment stays the same.
+    let comment = text.replace("\n", " ")
+    assert parse_recipe("${small()}# $comment\n")? == parse_recipe(small())?
+}
+
+test "an archive has the layout Linux expects" {
+    let archive = Archive.new()
+    archive.add_folder("d")
+    archive.add_file("d/f", "hello".as_bytes())
+    let bytes = archive.finish()
+    assert bytes.len() % 4 == 0
+    let text = std.text.from_utf8_lossy(bytes)
+    // 110 bytes of header, then the name and a zero.
+    assert text[0..14] == "07070100000000"
+    assert text[14..22] == "000041ed"
+    assert text[110..112] == "d\0"
+    assert text[112..118] == "070701"
+    assert text[112 + 14..112 + 22] == "000081ed"
+    assert text[112 + 54..112 + 62] == "00000005"
+    assert text[112 + 94..112 + 102] == "00000004"
+    assert text[222..226] == "d/f\0"
+    assert text[228..233] == "hello"
+    assert text[236..242] == "070701"
+    assert text.contains("TRAILER!!!")
+}
+
+test "answers from the virtual machine" {
+    let a = parse_answer("STATE 7\r\nEMPTY a b\r\nLOG x: y\r\nLOG z\r\nRESULT not-ready\r\n")
+    assert a == Answer { verdict: .NotReady, state: .Some(7), empty: ["a b"], log: ["x: y", "z"] }
+    assert parse_answer("") == Answer { verdict: .NoAnswer, state: .None, empty: [], log: [] }
+    assert parse_answer("RESULT good").verdict == .Good
+    assert parse_answer("RESULT lost").verdict == .Lost
+    assert parse_answer("RESULT died").verdict == .Died
+    assert parse_answer("RESULT no-mount").verdict == .NoMount
+    assert parse_answer("RESULT checker-broke").verdict == .CheckerBroke
+    assert parse_answer("RESULT goodish").verdict == .NoAnswer
+}

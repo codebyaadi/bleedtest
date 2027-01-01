@@ -1,0 +1,48 @@
+namespace bleed_core
+
+fn log_of(lines: [str]) -> Log {
+    let log = Log.new()
+    for line in lines {
+        let .Some(event) = parse_event(line) else { panic("bad line: $line") }
+        let ok: Option<()> = try log.append(move event)
+        assert ok is .Some(_)
+    }
+    log
+}
+
+test "notes count once they are written" {
+    let log = log_of(["W 1 5 - 0", "W 2 100 - 1", "w 1", "w 2", "W 3 100 - 2", "w 3", "W 4 101 - 3"])
+    assert log.notes(100) == [Note { content: 1, after: 4 }, Note { content: 2, after: 6 }]
+}
+
+test "one power cut after each flush that changed something" {
+    let log = log_of([
+        "W 1 5 - 0", "w 1", "F 2", "f 2",       // before the test starts
+        "W 3 6 - 1", "w 3", "F 4", "f 4",       // event 8
+        "W 5 7 - 2", "w 5", "F 6", "W 7 8 - 3", "f 6", // event 13: 7 is safe, 8 isn't
+        "F 8", "f 8",                            // event 15: nothing new, as block 8 isn't finished
+        "W 9 100 - 4", "w 9", "F 10", "f 10",   // event 19: only a note
+        "w 7", "F 11", "f 11",                   // after the test ends
+    ])
+    let a = Change { block: 5, content: 0 }
+    let b = Change { block: 6, content: 1 }
+    let c = Change { block: 7, content: 2 }
+    assert log.flush_points(100, 4, 19) == [
+        Point { events: 8, changes: [a, b], unclear: false },
+        Point { events: 13, changes: [a, b, c], unclear: false },
+        Point { events: 19, changes: [a, b, c], unclear: false },
+    ]
+}
+
+test "the final disk keeps everything except the notes" {
+    let log = log_of(["W 1 5 - 0", "w 1", "W 2 100 - 1", "w 2"])
+    assert log.point(4, 100, true).changes == [Change { block: 5, content: 0 }]
+    assert log.point(4, 100, false).changes == []
+}
+
+test "overlapping writes make a point unclear, but not if they are notes" {
+    let clash = log_of(["W 1 5 - 0", "W 2 5 - 1", "w 1", "w 2", "F 3", "f 3"])
+    assert clash.point(6, 100, false).unclear
+    let notes = log_of(["W 1 100 - 0", "W 2 100 - 1", "w 1", "w 2", "F 3", "f 3"])
+    assert !notes.point(6, 100, false).unclear
+}

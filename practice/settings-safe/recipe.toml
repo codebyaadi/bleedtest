@@ -1,0 +1,14 @@
+# A practice app that saves its settings correctly. Bleedtest must find nothing.
+name = "settings-safe"
+filesystem = "xfs"
+
+[app]
+start = "sh app.sh"
+ready = "test -e /tmp/ready"
+
+[test]
+workload = "sh workload.sh"
+verify = "sh verify.sh"
+
+[record]
+commit_pressure = true

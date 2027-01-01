@@ -1,0 +1,14 @@
+# A practice app that replaces its settings file without fsync. Bleedtest must catch it.
+name = "settings-unsafe"
+filesystem = "xfs"
+
+[app]
+start = "sh app.sh"
+ready = "test -e /tmp/ready"
+
+[test]
+workload = "sh workload.sh"
+verify = "sh verify.sh"
+
+[record]
+commit_pressure = true

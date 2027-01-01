@@ -1,0 +1,14 @@
+# A practice app that says "saved" before its note is on the disk. Bleedtest must catch it.
+name = "notes-early"
+filesystem = "ext4"
+
+[app]
+start = "sh app.sh"
+ready = "test -e /tmp/ready"
+
+[test]
+workload = "sh workload.sh"
+verify = "sh verify.sh"
+
+[record]
+commit_pressure = true

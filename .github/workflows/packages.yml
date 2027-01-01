@@ -20,7 +20,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        package: [bleed_core, bleed_nbd, bleed_host]
+        package: [bleed_core, bleed_nbd, bleed_recipe, bleed_host]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     defaults:

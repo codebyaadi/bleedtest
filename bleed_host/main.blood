@@ -4,32 +4,44 @@ namespace bleed_host
 priv const READ_SIZE: u64 = 1048576
 priv const MAX_TOGETHER: u64 = 67108864
 
-/// A mistake in how the program was used, or a damaged recording.
+/// A mistake in how the program was used, a broken recipe, or a damaged recording.
 @derive(Eq, Show) pub struct Problem { message: str }
 
+/// Bleedtest or a virtual machine failed. It says nothing about the app.
+@derive(Eq, Show) pub struct Trouble { message: str }
+
 priv const USAGE: str = "usage:
-  bleed_host serve SOCKET SIZE FOLDER
+  bleedtest run RECIPE_FOLDER OUTPUT_FOLDER
+      Test the app that RECIPE_FOLDER/recipe.toml describes. OUTPUT_FOLDER must not exist yet.
+      BLEEDTEST_SYSTEM must name the folder made by system/build.sh.
+      Exit code: 0 no bug found, 1 bug found, 2 bad recipe, 3 Bleedtest itself failed.
+  bleedtest serve SOCKET SIZE FOLDER
       Serve one NBD client on a Unix socket and record it into FOLDER.
       SIZE is in bytes and a multiple of 4096.
-  bleed_host image FOLDER EVENTS all|none FILE
+  bleedtest image FOLDER EVENTS all|none FILE
       Write the disk after a power cut that follows the first EVENTS events (or \"all\").
       Keep all or none of the blocks that may or may not survive."
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Stdio, std.sys.Unix } {
+pub fn main() -> u8 needs { std.sys.Host } {
     try {
         let command = arg(0)
+        if command == "run" {
+            if run(arg(1), arg(2), std.sys.Env.var("BLEEDTEST_SYSTEM") ?? "")? { return 1 }
+            return 0
+        }
         if command == "serve" { serve(arg(1), arg(2), arg(3))? }
         else if command == "image" { image(arg(1), arg(2), arg(3), arg(4))? }
         else { fail Problem { message: USAGE } }
         0
     } catch {
         Problem { message } => { std.sys.Stdio.eprintln(message); 2 }
-        std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("bleed_host: $path: $kind"); 1 }
-        std.Malformed { .. } => { std.sys.Stdio.eprintln("bleed_host: the recording isn't text"); 1 }
+        Trouble { message } => { std.sys.Stdio.eprintln("bleedtest: $message"); 3 }
+        std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("bleedtest: $path: $kind"); 3 }
+        std.Malformed { .. } => { std.sys.Stdio.eprintln("bleedtest: a file that should be text isn't"); 3 }
         bleed_core.LogError.ReusedId { at } | bleed_core.LogError.NotStarted { at }
         | bleed_core.LogError.EmptyWrite { at } | bleed_core.LogError.PastEndOfDisk { at } => {
-            std.sys.Stdio.eprintln("bleed_host: event $at makes no sense")
-            1
+            std.sys.Stdio.eprintln("bleedtest: event $at makes no sense")
+            3
         }
     }
 }
@@ -93,11 +105,12 @@ priv fn serve(socket: str, size_text: str, folder: str) -> ()
     std.sys.Stdio.write_out("recorded ${disk.events()} events\n")?
 }
 
-priv fn image(folder: str, events_text: str, keep_text: str, file: str) -> ()
-    needs { std.sys.Fs, std.sys.Stdio }
-    fails { Problem, std.sys.IoError, std.Malformed, bleed_core.LogError }
+/// A recording's size in bytes and its events.
+pub struct Recording { size: u64, log: bleed_core.Log }
+
+pub fn load(folder: str) -> Recording
+    needs { std.sys.Fs } fails { Problem, std.sys.IoError, std.Malformed, bleed_core.LogError }
 {
-    if keep_text != "all" && keep_text != "none" { fail Problem { message: USAGE } }
     let text = std.sys.Fs.read_text("$folder/events.txt")?
     // A cut-off last line could still look like an event, such as "w 1" from "w 12".
     if !text.ends_with("\n") { fail Problem { message: "the recording is cut off" } }
@@ -115,27 +128,41 @@ priv fn image(folder: str, events_text: str, keep_text: str, file: str) -> ()
         }
         log.append(move event)?
     }
+    Recording { size, log }
+}
 
-    let n = log.len()
-    if events_text != "all" { n = number(events_text, "EVENTS")? }
-    if n > log.len() { fail Problem { message: "the recording has only ${log.len()} events" } }
-    let cut = log.cut(n)
-    let keep: Vec<bool> = []
-    for _ in 0..cut.optional() { keep.push(keep_text == "all") }
-
-    let blocks = std.sys.Fs.open("$folder/blocks.bin", std.sys.OpenHow.Read)?
-    defer std.sys.Fs.close_quiet(move blocks)
+/// Writes a disk of `size` bytes that is all zeros except for `changes`.
+pub fn write_disk(blocks: std.os.Fd, changes: [bleed_core.Change], size: u64, file: str) -> ()
+    needs { std.sys.Fs } fails { Problem, std.sys.IoError }
+{
     let target = std.sys.Fs.open(file, std.sys.OpenHow.ReadWriteCreateTrunc)?
     defer std.sys.Fs.close_quiet(move target)
     let block = std.bytes.Bytes.zeroed(bleed_nbd.BLOCK_SIZE)
     // Writing the last block first gives the file its full size. The gaps read as zeros.
     let _ = std.sys.Fs.write_at(target, size - bleed_nbd.BLOCK_SIZE, block)?
-    let changes = cut.disk(keep)
     for change in changes {
         block.clear()
         let got = std.sys.Fs.read_at(blocks, change.content * bleed_nbd.BLOCK_SIZE, bleed_nbd.BLOCK_SIZE, mut block)?
         if got != bleed_nbd.BLOCK_SIZE { fail Problem { message: "blocks.bin is too short" } }
         let _ = std.sys.Fs.write_at(target, change.block * bleed_nbd.BLOCK_SIZE, block)?
     }
+}
+
+priv fn image(folder: str, events_text: str, keep_text: str, file: str) -> ()
+    needs { std.sys.Fs, std.sys.Stdio }
+    fails { Problem, std.sys.IoError, std.Malformed, bleed_core.LogError }
+{
+    if keep_text != "all" && keep_text != "none" { fail Problem { message: USAGE } }
+    let recording = load(folder)?
+    let n = recording.log.len()
+    if events_text != "all" { n = number(events_text, "EVENTS")? }
+    if n > recording.log.len() { fail Problem { message: "the recording has only ${recording.log.len()} events" } }
+    let cut = recording.log.cut(n)
+    let keep: Vec<bool> = []
+    for _ in 0..cut.optional() { keep.push(keep_text == "all") }
+    let changes = cut.disk(keep)
+    let blocks = std.sys.Fs.open("$folder/blocks.bin", std.sys.OpenHow.Read)?
+    defer std.sys.Fs.close_quiet(move blocks)
+    write_disk(blocks, changes, recording.size, file)?
     std.sys.Stdio.write_out("$n events, ${changes.len()} changed blocks, ${cut.optional()} optional, ${cut.uncertain.len()} uncertain\n")?
 }

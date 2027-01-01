@@ -1,0 +1,60 @@
+namespace bleed_recipe
+
+/// What happened when the app was started on a disk that lost power.
+@derive(Copy, Eq, Show) pub enum Verdict {
+    Good,
+    NoMount,
+    NotReady,
+    Died,
+    Lost,
+    /// The recipe's own `verify` broke, which says nothing about the app.
+    CheckerBroke,
+    /// The virtual machine didn't finish, or said something else.
+    NoAnswer,
+}
+
+@derive(Eq, Show) pub struct Answer {
+    verdict: Verdict,
+    /// The state that the virtual machine says it checked.
+    state: Option<u64>,
+    /// Files with nothing in them, before the app started.
+    empty: Vec<str>,
+    /// The last lines from the app or from `verify`.
+    log: Vec<str>,
+}
+
+/// Reads what the virtual machine said. See `system/init`.
+pub fn parse_answer(output: str) -> Answer {
+    let answer = Answer { verdict: .NoAnswer, state: .None, empty: [], log: [] }
+    for raw in std.text.split(output, "\n") {
+        let line = raw.trim()
+        if line.starts_with("STATE ") { answer.state = try std.num.parse_u64(line[6..]) }
+        else if line.starts_with("EMPTY ") { answer.empty.push(line[6..].to_owned()) }
+        else if line.starts_with("LOG ") { answer.log.push(line[4..].to_owned()) }
+        else if line.starts_with("RESULT ") { answer.verdict = verdict_of(line[7..]) }
+    }
+    answer
+}
+
+priv fn verdict_of(word: str) -> Verdict {
+    if word == "good" { return .Good }
+    if word == "no-mount" { return .NoMount }
+    if word == "not-ready" { return .NotReady }
+    if word == "died" { return .Died }
+    if word == "lost" { return .Lost }
+    if word == "checker-broke" { return .CheckerBroke }
+    .NoAnswer
+}
+
+/// The verdict as a sentence for the report.
+pub fn Verdict.sentence(verdict: Verdict) -> str {
+    match verdict {
+        .Good => "Everything was fine",
+        .NoMount => "The filesystem could not be mounted",
+        .NotReady => "The app did not start",
+        .Died => "The app started, then stopped",
+        .Lost => "The app started, but lost saved data",
+        .CheckerBroke => "The recipe's verify command broke",
+        .NoAnswer => "The virtual machine did not finish",
+    }
+}

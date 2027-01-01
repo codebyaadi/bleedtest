@@ -1,11 +1,11 @@
-/// The parts of Bleedtest that touch the outside world. For now: the recording disk server, and a
-/// command that rebuilds the disk after a power cut.
+/// The `bleedtest` command: everything that touches files, sockets and virtual machines.
 Package {
     name: "bleed_host"
     entry: "bleed_host.main"
-    caps: [.Env, .Fs, .Net, .Stdio]
+    caps: [.Env, .Fs, .Net, .Process, .Stdio]
     deps: [
         Dep { name: "bleed_core", caps: [] }
         Dep { name: "bleed_nbd", caps: [] }
+        Dep { name: "bleed_recipe", caps: [] }
     ]
 }

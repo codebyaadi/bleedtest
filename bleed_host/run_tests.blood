@@ -1,0 +1,30 @@
+namespace bleed_host
+
+fn answer(verdict: bleed_recipe.Verdict, empty: [str]) -> bleed_recipe.Answer {
+    bleed_recipe.Answer { verdict, state: .Some(3), empty: empty.to_vec(), log: ["why"] }
+}
+
+test "only what was said before the power cut counts" {
+    let acks = [Ack { text: "a", after: 5 }, Ack { text: "b", after: 9 }]
+    assert said_by(acks, 4) == []
+    assert said_by(acks, 5) == ["a"]
+    assert said_by(acks, 9) == ["a", "b"]
+}
+
+test "failures that look the same are one bug" {
+    let bugs: Vec<Bug> = []
+    let control = answer(.Good, ["always-empty"])
+    add_bug(mut bugs, 10, answer(.NotReady, ["always-empty", "x"]), control)
+    add_bug(mut bugs, 20, answer(.NotReady, ["x"]), control)
+    add_bug(mut bugs, 30, answer(.Lost, ["x"]), control)
+    add_bug(mut bugs, 40, answer(.Lost, []), control)
+    assert bugs.len() == 3
+    assert bugs[0].count == 2 && bugs[0].events == 10 && bugs[0].empty == ["x"]
+    assert bugs[1].count == 1 && bugs[1].verdict == .Lost
+}
+
+test "an answer about another disk is not an answer" {
+    assert answered(answer(.Good, []), 3)
+    assert !answered(answer(.Good, []), 4)
+    assert !answered(answer(.NoAnswer, []), 3)
+}

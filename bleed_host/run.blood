@@ -1,0 +1,312 @@
+namespace bleed_host
+
+/// Blocks kept free after the filesystem for messages between Bleedtest and the virtual machine.
+priv const RESERVED: u64 = 256
+/// How many virtual machines check disks at the same time.
+priv const CHECKERS: u64 = 4
+/// How often a failure is repeated before it is called a bug.
+priv const REPEATS: u64 = 3
+/// How long the recording, and one check after the app's own time limit, may take.
+priv const RECORD_SECONDS: u64 = 180
+priv const CHECK_SECONDS: u64 = 40
+priv const MAX_FILE: u64 = 268435456
+
+/// Everything that stays the same during one run.
+priv struct Setup { recipe: bleed_recipe.Recipe, system: str, out: str, size: u64, reserved: u64 }
+
+/// A disk to check, and what the app had said was saved by then.
+priv struct State { events: u64, changes: Vec<bleed_core.Change>, acks: Vec<str> }
+
+priv struct Ack { text: str, after: u64 }
+
+/// Failures that look the same.
+priv struct Bug { verdict: bleed_recipe.Verdict, empty: Vec<str>, log: Vec<str>, events: u64, count: u64 }
+
+/// Tests an app. Returns whether it has a bug.
+pub fn run(folder: str, out: str, system: str) -> bool
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { Problem, Trouble, std.sys.IoError, std.Malformed, bleed_core.LogError }
+{
+    if folder.is_empty() || out.is_empty() { fail Problem { message: USAGE } }
+    if system.is_empty() { fail Problem { message: "BLEEDTEST_SYSTEM must name the folder made by system/build.sh" } }
+    if std.sys.Fs.exists(out)? { fail Problem { message: "$out already exists" } }
+    let text = std.sys.Fs.read_text("$folder/recipe.toml")?
+    let recipe = try { bleed_recipe.parse_recipe(text)? } catch {
+        bleed_recipe.BadRecipe { message } => fail Problem { message: "$folder/recipe.toml: $message" }
+    }
+    let size = recipe.disk_mb * 1048576
+    let setup = Setup { recipe, system: system.clone(), out: out.clone(), size, reserved: size / bleed_nbd.BLOCK_SIZE - RESERVED }
+    std.sys.Fs.make_dir_all("$out/recording")?
+    write_initrd(setup, folder)?
+
+    record(setup)?
+    let log = load("$out/recording")?.log
+    let blocks = std.sys.Fs.open("$out/recording/blocks.bin", std.sys.OpenHow.Read)?
+    defer std.sys.Fs.close_quiet(move blocks)
+    let begin: Option<u64> = .None
+    let end: Option<u64> = .None
+    let acks: Vec<Ack> = []
+    for note in log.notes(setup.reserved) {
+        let said = read_note(blocks, note.content)?
+        if said == "MARK begin" { begin = .Some(note.after) }
+        else if said == "MARK end" { end = .Some(note.after) }
+        else if said.starts_with("ACK ") { acks.push(Ack { text: said[4..].to_owned(), after: note.after }) }
+    }
+    let .Some(from) = begin else { fail Trouble { message: "the recording has no beginning" } }
+    let .Some(to) = end else { fail Trouble { message: "the recording has no end" } }
+    say("Recorded      ${log.len()} disk events; the app said ${acks.len()} times that something was saved")?
+
+    // Controls first: after a clean stop, the app must be fine. If not, the recipe is wrong.
+    let last = log.point(log.len(), setup.reserved, true)
+    let clean = State { events: last.events, changes: last.changes.clone(), acks: said_by(acks, log.len()) }
+    let controls = check_all(setup, blocks, [clean], [0, 0])?
+    for answer in controls {
+        if answer.verdict != .Good {
+            say("Control       ${answer.verdict.sentence()} after a clean stop, with no power cut")?
+            for line in answer.log { say("              > $line")? }
+            fail Problem { message: "The recipe is wrong, not the app. Does the app keep all its data in /data?" }
+        }
+    }
+    say("Controls      passed: the app is fine after a clean stop")?
+
+    let states: Vec<State> = []
+    let unclear: u64 = 0
+    for point in log.flush_points(setup.reserved, from, to) {
+        if point.unclear { unclear += 1 }
+        else { states.push(State { events: point.events, changes: point.changes.clone(), acks: said_by(acks, point.events) }) }
+    }
+    if states.is_empty() {
+        fail Problem { message: "Nothing was flushed during the test, so there is nothing to check. Try commit_pressure = true" }
+    }
+    let all: Vec<u64> = []
+    for i in 0..states.len() { all.push(i) }
+    let answers = check_all(setup, blocks, states, all)?
+
+    // Repeat every failure. Only one that happens each time is a bug.
+    let again: Vec<u64> = []
+    for i in 0..states.len() {
+        if answers[i].verdict == .CheckerBroke {
+            for line in answers[i].log { say("              > $line")? }
+            fail Problem { message: "The recipe's verify command broke after event ${states[i].events}" }
+        }
+        if answers[i].verdict != .Good {
+            for _ in 0..REPEATS { again.push(i) }
+        }
+    }
+    let repeated = check_all(setup, blocks, states, again)?
+    let bugs: Vec<Bug> = []
+    let unstable: u64 = 0
+    let failed: u64 = 0
+    for k in 0..again.len() / REPEATS {
+        let i = again[k * REPEATS]
+        let steady = true
+        for j in 0..REPEATS {
+            if repeated[k * REPEATS + j].verdict != answers[i].verdict { steady = false }
+        }
+        if steady {
+            failed += 1
+            add_bug(mut bugs, states[i].events, answers[i], controls[0])
+        } else { unstable += 1 }
+    }
+
+    say("Tested        ${states.len()} power cuts, each losing everything that wasn't protected")?
+    if unclear > 0 { say("Skipped       $unclear power cuts where two writes overlapped")? }
+    if unstable > 0 { say("Unstable      $unstable power cuts failed, but not every time")? }
+    if bugs.is_empty() {
+        say("Result        PASS: no bug found")?
+        return false
+    }
+    say("Result        FAIL: $failed of ${states.len()} power cuts, ${bugs.len()} different failures")?
+    for n in 0..bugs.len() {
+        say("")?
+        say("[${n + 1}] ${bugs[n].verdict.sentence()}")?
+        say("    Seen      in ${bugs[n].count} power cuts, first after disk event ${bugs[n].events}")?
+        for file in bugs[n].empty { say("    Empty     $file (it wasn't empty after a clean stop)")? }
+        for line in bugs[n].log { say("    Output    $line")? }
+    }
+    true
+}
+
+priv fn say(line: str) -> () needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("$line\n")?
+}
+
+/// What the app had said was saved by the time there were `events` events.
+pub fn said_by(acks: [Ack], events: u64) -> Vec<str> {
+    let said: Vec<str> = []
+    for ack in acks {
+        if ack.after <= events { said.push(ack.text.clone()) }
+    }
+    said
+}
+
+/// Groups failures that end the same way and leave the same files empty.
+pub fn add_bug(mut bugs: Vec<Bug>, events: u64, answer: bleed_recipe.Answer, control: bleed_recipe.Answer) {
+    let empty: Vec<str> = []
+    for file in answer.empty {
+        let normal = false
+        for other in control.empty {
+            if other == file { normal = true }
+        }
+        if !normal { empty.push(file.clone()) }
+    }
+    for i in 0..bugs.len() {
+        if bugs[i].verdict == answer.verdict && bugs[i].empty == empty {
+            bugs[i].count += 1
+            return
+        }
+    }
+    bugs.push(Bug { verdict: answer.verdict, empty, log: answer.log.clone(), events, count: 1 })
+}
+
+priv fn read_note(blocks: std.os.Fd, content: u64) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.bytes.Bytes.new()
+    let _ = std.sys.Fs.read_at(blocks, content * bleed_nbd.BLOCK_SIZE, bleed_nbd.BLOCK_SIZE, mut bytes)?
+    std.text.split(std.text.from_utf8_lossy(bytes.view_of()), "\n")[0].clone()
+}
+
+/// The virtual machine's first files: the small Linux system, followed by this recipe.
+priv fn write_initrd(setup: Setup, folder: str) -> () needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let recipe = setup.recipe
+    let archive = bleed_recipe.Archive.new()
+    archive.add_folder("recipe")
+    pack(folder, "recipe", mut archive)?
+    archive.add_folder("bleedtest")
+    archive.add_file("bleedtest/start", "${recipe.start}\n".as_bytes())
+    archive.add_file("bleedtest/ready", "${recipe.ready}\n".as_bytes())
+    archive.add_file("bleedtest/workload", "${recipe.workload}\n".as_bytes())
+    if !recipe.verify.is_empty() { archive.add_file("bleedtest/verify", "${recipe.verify}\n".as_bytes()) }
+    let filesystem = "xfs"
+    if recipe.filesystem == .Ext4 { filesystem = "ext4" }
+    let pressure = 0
+    if recipe.commit_pressure { pressure = 1 }
+    archive.add_file("bleedtest/settings", "FILESYSTEM=$filesystem\nFS_BLOCKS=${setup.reserved}\nREADY_SECONDS=${recipe.ready_timeout_s}\nCOMMIT_PRESSURE=$pressure\n".as_bytes())
+
+    let target = std.sys.Fs.open("${setup.out}/initrd", std.sys.OpenHow.CreateNew)?
+    defer std.sys.Fs.close_quiet(move target)
+    std.sys.Fs.write_all(target, read_file("${setup.system}/base.cpio")?)?
+    std.sys.Fs.write_all(target, archive.finish())?
+}
+
+/// Adds everything in `folder` to the archive, under `name`.
+pub fn pack(folder: str, name: str, mut archive: bleed_recipe.Archive) -> ()
+    needs { std.sys.Fs } fails { Problem, std.sys.IoError }
+{
+    for entry in std.sys.Fs.list(folder)? {
+        let from = "$folder/${entry.name}"
+        let to = "$name/${entry.name}"
+        if entry.kind == .Dir {
+            archive.add_folder(to)
+            pack(from, to, mut archive)?
+        }
+        else if entry.kind == .File { archive.add_file(to, read_file(from)?) }
+        else { fail Problem { message: "$from isn't an ordinary file or folder" } }
+    }
+}
+
+priv fn read_file(path: str) -> Vec<u8> needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let file = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    defer std.sys.Fs.close_quiet(move file)
+    let size = std.sys.Fs.size(file)?
+    if size > MAX_FILE { fail Problem { message: "$path is larger than 256 MB" } }
+    let bytes = std.bytes.Bytes.new()
+    let got = std.sys.Fs.read_at(file, 0, size, mut bytes)?
+    if got != size { fail Problem { message: "$path changed while it was being read" } }
+    bytes.into_vec()
+}
+
+/// The command that starts a virtual machine. `disk` describes a block device named "test".
+priv fn machine(setup: Setup, task: str, name: str, disk: [str], seconds: u64) -> std.sys.Command {
+    let cmd = std.sys.command("qemu-system-x86_64")
+    let args: Vec<str> = [
+        "-machine", "q35,accel=kvm", "-cpu", "host", "-smp", "2", "-m", "${setup.recipe.memory_mb}",
+        "-kernel", "${setup.system}/vmlinuz", "-initrd", "${setup.out}/initrd",
+        "-append", "console=ttyS0 panic=-1 quiet TASK=$task",
+        "-device", "virtio-blk-pci,drive=test,write-cache=on,logical_block_size=4096,physical_block_size=4096,discard=off,write-zeroes=off",
+        "-display", "none", "-monitor", "none", "-nic", "none", "-no-reboot",
+        // The kernel's messages go to a file, and our own guest's answers to standard output.
+        "-serial", "file:${setup.out}/$name.console", "-serial", "stdio",
+    ]
+    for arg in args { cmd.args.push(arg.clone()) }
+    for arg in disk { cmd.args.push(arg.clone()) }
+    cmd.timeout_ns = seconds * 1000000000
+    cmd
+}
+
+/// Runs the workload on a recorded disk.
+priv fn record(setup: Setup) -> ()
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Problem, Trouble, std.sys.IoError }
+{
+    let out = setup.out.clone()
+    let server = std.sys.command(std.sys.Process.self_path()?)
+    for arg in ["serve", "$out/disk.sock", "${setup.size}", "$out/recording"] { server.args.push(arg.clone()) }
+    server.timeout_ns = RECORD_SECONDS * 1000000000
+    let vm = machine(setup, "record", "record", [
+        // `open-timeout` waits for the disk server to start.
+        "-blockdev", "driver=nbd,node-name=net,server.type=unix,server.path=$out/disk.sock,export=disk,open-timeout=10,cache.direct=on,cache.no-flush=off",
+        "-blockdev", "driver=raw,node-name=test,file=net,cache.direct=on,cache.no-flush=off",
+    ], RECORD_SECONDS)
+    let ran = std.sys.run_batch([server, vm], 2)?
+    let said = ran[1].stdout.clone()
+    if said.contains("RESULT recorded") && ran[0].status == std.sys.Exit.Code { code: 0 } { return }
+
+    for line in bleed_recipe.parse_answer(said).log { say("              > $line")? }
+    if said.contains("RESULT not-ready") { fail Problem { message: "The app didn't become ready, even on a new disk" } }
+    if said.contains("RESULT workload-failed") { fail Problem { message: "The workload failed" } }
+    if said.contains("RESULT died") { fail Problem { message: "The app stopped during the workload" } }
+    if said.contains("RESULT busy") { fail Problem { message: "The app was still using its disk after it was stopped" } }
+    fail Trouble { message: "the recording failed\ndisk server: ${ran[0].stderr}\nvirtual machine: $said ${ran[1].stderr}" }
+}
+
+/// Checks the states that `picks` names, several at a time, and answers in the same order.
+priv fn check_all(setup: Setup, blocks: std.os.Fd, states: [State], picks: [u64]) -> Vec<bleed_recipe.Answer>
+    needs { std.sys.Fs, std.sys.Process } fails { Problem, Trouble, std.sys.IoError }
+{
+    let answers: Vec<bleed_recipe.Answer> = []
+    let next: u64 = 0
+    while next < picks.len() {
+        let end = std.num.min(next + CHECKERS, picks.len())
+        let group = check_group(setup, blocks, states, picks[next..end])?
+        for i in 0..group.len() {
+            let pick = picks[next + i]
+            if answered(group[i], pick) { answers.push(group[i].clone()); continue }
+            // One more chance, alone, in case the computer was too busy.
+            let second = check_group(setup, blocks, states, [pick])?
+            if !answered(second[0], pick) {
+                fail Trouble { message: "a virtual machine gave no answer after event ${states[pick].events}; see ${setup.out}/check-0.console" }
+            }
+            answers.push(second[0].clone())
+        }
+        next = end
+    }
+    answers
+}
+
+/// Whether this is an answer about the right disk.
+pub fn answered(answer: bleed_recipe.Answer, pick: u64) -> bool {
+    answer.verdict != .NoAnswer && answer.state == .Some(pick)
+}
+
+priv fn check_group(setup: Setup, blocks: std.os.Fd, states: [State], picks: [u64]) -> Vec<bleed_recipe.Answer>
+    needs { std.sys.Fs, std.sys.Process } fails { Problem, std.sys.IoError }
+{
+    let machines: Vec<std.sys.Command> = []
+    for i in 0..picks.len() {
+        let file = "${setup.out}/check-$i.img"
+        write_disk(blocks, states[picks[i]].changes, setup.size, file)?
+        let message = "STATE ${picks[i]}\n"
+        for ack in states[picks[i]].acks { message.push(ack); message.push("\n") }
+        if message.len() > RESERVED * bleed_nbd.BLOCK_SIZE { fail Problem { message: "The app said too often that something was saved" } }
+        let disk = std.sys.Fs.open(file, std.sys.OpenHow.ReadWrite)?
+        defer std.sys.Fs.close_quiet(move disk)
+        let _ = std.sys.Fs.write_at(disk, setup.reserved * bleed_nbd.BLOCK_SIZE, message.as_bytes())?
+        machines.push(machine(setup, "check", "check-$i", [
+            "-blockdev", "driver=file,node-name=file,filename=$file",
+            "-blockdev", "driver=raw,node-name=test,file=file",
+        ], CHECK_SECONDS + setup.recipe.ready_timeout_s))
+    }
+    let answers: Vec<bleed_recipe.Answer> = []
+    for ran in std.sys.run_batch(machines, CHECKERS)? { answers.push(bleed_recipe.parse_answer(ran.stdout)) }
+    for i in 0..picks.len() { std.sys.Fs.remove("${setup.out}/check-$i.img")? }
+    answers
+}

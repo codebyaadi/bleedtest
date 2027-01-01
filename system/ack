@@ -1,0 +1,11 @@
+#!/bin/busybox sh
+# ack TEXT: tells Bleedtest that the app has said TEXT is saved.
+# The message goes straight to a reserved block after the filesystem, so it lands in the recording
+# in the right order. It doesn't flush anything.
+. /bleedtest/settings
+kind=${NOTE_KIND:-ACK}
+file=$(mktemp /tmp/note.XXXXXX)
+{ printf '%s %s\n' "$kind" "$*"; cat /dev/zero; } 2>/dev/null | head -c 4096 > "$file"
+head -n 1 "$file" | grep -qxF -- "$kind $*" || { echo "ack: one line of up to 4,000 bytes, please" >&2; exit 1; }
+dd if="$file" of=/dev/vda bs=4096 count=1 seek="$FS_BLOCKS" oflag=direct conv=notrunc 2>/dev/null || { echo "ack: can't write" >&2; exit 1; }
+rm "$file"

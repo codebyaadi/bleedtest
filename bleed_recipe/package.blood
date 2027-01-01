@@ -1,0 +1,6 @@
+/// Describing a test, and understanding what the virtual machine says about it. `caps: []` keeps
+/// this package away from files and programs.
+Package {
+    name: "bleed_recipe"
+    caps: []
+}

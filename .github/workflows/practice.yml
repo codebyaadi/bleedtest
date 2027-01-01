@@ -1,0 +1,46 @@
+# Milestone M3 (see DESIGN.md): `bleedtest run` on apps whose bugs are known.
+name: Practice apps
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - bleed_*/**
+      - practice/**
+      - system/**
+      - tests/practice.sh
+      - workspace.blood
+      - .github/workflows/practice.yml
+      - .github/actions/install-blood/**
+
+permissions:
+  contents: read
+
+jobs:
+  practice:
+    name: ${{ matrix.case }}
+    strategy:
+      fail-fast: false
+      matrix:
+        case: [settings-safe, settings-unsafe, notes-early, broken-recipe]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/install-blood
+      - name: Build Bleedtest
+        run: blood build bleed_host.main --release -o "$RUNNER_TEMP/bleedtest"
+      - name: Install QEMU and build the small Linux system
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends \
+            qemu-system-x86 busybox-static cpio xfsprogs zstd kmod
+          bash system/build.sh "$RUNNER_TEMP/system"
+          sudo chmod 666 /dev/kvm
+      - name: Test the practice app
+        run: time BLEEDTEST_SYSTEM="$RUNNER_TEMP/system" bash tests/practice.sh "$RUNNER_TEMP/bleedtest" ${{ matrix.case }}

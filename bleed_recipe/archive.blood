@@ -1,0 +1,46 @@
+namespace bleed_recipe
+
+/// Files for the virtual machine, in the format Linux unpacks when it starts ("newc" cpio).
+pub struct Archive { priv bytes: std.bytes.Bytes }
+
+pub fn Archive.new() -> Archive { Archive { bytes: std.bytes.Bytes.new() } }
+
+pub fn Archive.add_folder(mut archive: Archive, name: str) {
+    archive.entry(name, 0x41ed, [])
+}
+
+/// Every file can be run as a program. That is simpler than asking, and harmless here.
+pub fn Archive.add_file(mut archive: Archive, name: str, data: [u8]) {
+    archive.entry(name, 0x81ed, data)
+}
+
+pub fn Archive.finish(move archive: Archive) -> Vec<u8> {
+    archive.entry("TRAILER!!!", 0, [])
+    archive.bytes.into_vec()
+}
+
+priv fn Archive.entry(mut archive: Archive, name: str, mode: u64, data: [u8]) {
+    archive.bytes.push_str("070701")
+    // inode, mode, user, group, links, time, size, 4 device numbers, name length with its zero, check
+    let fields: Vec<u64> = [0, mode, 0, 0, 1, 0, data.len(), 0, 0, 0, 0, name.len() + 1, 0]
+    for field in fields { archive.bytes.push_str(hex8(field)) }
+    archive.bytes.push_str(name)
+    archive.bytes.push_byte(0)
+    archive.pad()
+    archive.bytes.push_bytes(data)
+    archive.pad()
+}
+
+priv fn Archive.pad(mut archive: Archive) {
+    while archive.bytes.len() % 4 != 0 { archive.bytes.push_byte(0) }
+}
+
+priv fn hex8(n: u64) -> str {
+    let digits = "0123456789abcdef"
+    let out = ""
+    for i in 0..8 {
+        let digit = (n >> ((7 - i) * 4)) & 15
+        out.push(digits[digit..digit + 1])
+    }
+    out
+}
