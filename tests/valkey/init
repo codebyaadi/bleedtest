@@ -14,7 +14,7 @@ finish() { echo "$1"; poweroff -f; sleep 60; }
 cli() { valkey-cli -p 7200 "$@" 2>/dev/null | tr -d '\r'; }
 start_valkey() {
   valkey-server --port 7200 --dir /data --cluster-enabled yes --appendonly yes \
-    --logfile /tmp/valkey.log &
+    --logfile /tmp/valkey.log > /tmp/valkey.out 2>&1 &
   server=$!
   for _ in $(seq 100); do
     [ "$(cli ping)" = PONG ] && return 0
