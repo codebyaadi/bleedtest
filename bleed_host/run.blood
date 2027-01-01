@@ -50,7 +50,7 @@ pub fn run(folder: str, out: str, system: str) -> bool
         let said = read_note(blocks, note.content)?
         if said == "MARK begin" { begin = .Some(note.after) }
         else if said == "MARK end" { end = .Some(note.after) }
-        else if said.starts_with("ACK ") { acks.push(Ack { text: said[4..].to_owned(), after: note.after }) }
+        else if said.starts_with("ACK ") { acks.push(Ack { text: said[4..].clone(), after: note.after }) }
     }
     let .Some(from) = begin else { fail Trouble { message: "the recording has no beginning" } }
     let .Some(to) = end else { fail Trouble { message: "the recording has no end" } }
@@ -172,15 +172,15 @@ priv fn write_initrd(setup: Setup, folder: str) -> () needs { std.sys.Fs } fails
     archive.add_folder("recipe")
     pack(folder, "recipe", mut archive)?
     archive.add_folder("bleedtest")
-    archive.add_file("bleedtest/start", "${recipe.start}\n".as_bytes())
-    archive.add_file("bleedtest/ready", "${recipe.ready}\n".as_bytes())
-    archive.add_file("bleedtest/workload", "${recipe.workload}\n".as_bytes())
-    if !recipe.verify.is_empty() { archive.add_file("bleedtest/verify", "${recipe.verify}\n".as_bytes()) }
+    archive.add_file("bleedtest/start", std.bytes.of_str("${recipe.start}\n"))
+    archive.add_file("bleedtest/ready", std.bytes.of_str("${recipe.ready}\n"))
+    archive.add_file("bleedtest/workload", std.bytes.of_str("${recipe.workload}\n"))
+    if !recipe.verify.is_empty() { archive.add_file("bleedtest/verify", std.bytes.of_str("${recipe.verify}\n")) }
     let filesystem = "xfs"
     if recipe.filesystem == .Ext4 { filesystem = "ext4" }
-    let pressure = 0
+    let pressure: u64 = 0
     if recipe.commit_pressure { pressure = 1 }
-    archive.add_file("bleedtest/settings", "FILESYSTEM=$filesystem\nFS_BLOCKS=${setup.reserved}\nREADY_SECONDS=${recipe.ready_timeout_s}\nCOMMIT_PRESSURE=$pressure\n".as_bytes())
+    archive.add_file("bleedtest/settings", std.bytes.of_str("FILESYSTEM=$filesystem\nFS_BLOCKS=${setup.reserved}\nREADY_SECONDS=${recipe.ready_timeout_s}\nCOMMIT_PRESSURE=$pressure\n"))
 
     let target = std.sys.Fs.open("${setup.out}/initrd", std.sys.OpenHow.CreateNew)?
     defer std.sys.Fs.close_quiet(move target)
@@ -299,7 +299,7 @@ priv fn check_group(setup: Setup, blocks: std.os.Fd, states: [State], picks: [u6
         if message.len() > RESERVED * bleed_nbd.BLOCK_SIZE { fail Problem { message: "The app said too often that something was saved" } }
         let disk = std.sys.Fs.open(file, std.sys.OpenHow.ReadWrite)?
         defer std.sys.Fs.close_quiet(move disk)
-        let _ = std.sys.Fs.write_at(disk, setup.reserved * bleed_nbd.BLOCK_SIZE, message.as_bytes())?
+        let _ = std.sys.Fs.write_at(disk, setup.reserved * bleed_nbd.BLOCK_SIZE, std.bytes.of_str(message))?
         machines.push(machine(setup, "check", "check-$i", [
             "-blockdev", "driver=file,node-name=file,filename=$file",
             "-blockdev", "driver=raw,node-name=test,file=file",

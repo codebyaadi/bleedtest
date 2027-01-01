@@ -53,7 +53,7 @@ test "random recipes never crash the reader" (seed: u64, mut t: std.Tape) {
 test "an archive has the layout Linux expects" {
     let archive = Archive.new()
     archive.add_folder("d")
-    archive.add_file("d/f", "hello".as_bytes())
+    archive.add_file("d/f", std.bytes.of_str("hello"))
     let bytes = archive.finish()
     assert bytes.len() % 4 == 0
     let text = std.text.from_utf8_lossy(bytes)

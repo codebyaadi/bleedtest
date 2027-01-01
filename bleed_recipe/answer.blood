@@ -29,8 +29,8 @@ pub fn parse_answer(output: str) -> Answer {
     for raw in std.text.split(output, "\n") {
         let line = raw.trim()
         if line.starts_with("STATE ") { answer.state = try std.num.parse_u64(line[6..]) }
-        else if line.starts_with("EMPTY ") { answer.empty.push(line[6..].to_owned()) }
-        else if line.starts_with("LOG ") { answer.log.push(line[4..].to_owned()) }
+        else if line.starts_with("EMPTY ") { answer.empty.push(line[6..].clone()) }
+        else if line.starts_with("LOG ") { answer.log.push(line[4..].clone()) }
         else if line.starts_with("RESULT ") { answer.verdict = verdict_of(line[7..]) }
     }
     answer

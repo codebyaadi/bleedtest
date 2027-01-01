@@ -22,7 +22,7 @@ priv const USAGE: str = "usage:
       Write the disk after a power cut that follows the first EVENTS events (or \"all\").
       Keep all or none of the blocks that may or may not survive."
 
-pub fn main() -> u8 needs { std.sys.Host } {
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio, std.sys.Unix } {
     try {
         let command = arg(0)
         if command == "run" {
