@@ -431,6 +431,15 @@ This is a good first target because the issue includes exact steps, and its auth
 
 **If it fails:** stop and find out why before building anything else.
 
+**Result (1 January 2027): passed.** Valkey 9.2.2 on XFS, Linux 6.8, default settings, with the power cut after each flush and every unprotected block lost:
+
+| Version | Power cuts | `nodes.conf` empty and node ID changed |
+|---|---|---|
+| As released | 20 | 19 |
+| With the missing `fsync` added | 60 | 0 |
+
+The one good state came before the first unsynced save reached the disk. The fixed version has more power cuts because its extra `fsync` calls cause more flushes. The issue's own steps, run without Bleedtest, gave the same answer for both versions. The test is in `tests/valkey/`, and runs on GitHub whenever the disk server changes.
+
 ### M3: A real tool
 - Recipes, control tests, all four tiers, duplicate removal, reusable checker VMs, JSON output.
 
@@ -474,7 +483,7 @@ This is a good first target because the issue includes exact steps, and its auth
 ## 18. Open questions
 
 1. Can one VM switch disk contents reliably, or must the disk be unplugged and replugged? *Decide in M3.*
-2. What is the easiest way to build system images: exporting a Docker image, or a small script? *Decide in M2.*
+2. What is the easiest way to build system images: exporting a Docker image, or a small script? *A small script was enough for M2 (`tests/valkey/vm.sh`). Decide for recipes in M3.*
 3. How many states per minute can a GitHub runner check? *Measure in M3, before promising any speed.*
 4. Should Btrfs be next? It is copy-on-write, so its failures may look very different.
 5. Which license? MIT would match Blood.
@@ -664,5 +673,5 @@ Agent mode does not change these. Phase 1 comes first.
 3. [x] Write `bleed_core`: the event types and the four rules in section 6, with the slow comparison version
 4. [x] Write `bleed_nbd`: handshake, read, write, flush and disconnect
 5. [x] Boot a VM with the Blood disk attached (on GitHub, like all VM steps)
-6. [ ] Reproduce the Valkey bug by following the issue's own steps *without* Bleedtest, to have a trusted reference
-7. [ ] Reproduce it with Bleedtest
+6. [x] Reproduce the Valkey bug by following the issue's own steps *without* Bleedtest, to have a trusted reference
+7. [x] Reproduce it with Bleedtest
