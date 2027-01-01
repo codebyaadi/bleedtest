@@ -20,7 +20,7 @@ priv struct State { events: u64, changes: Vec<bleed_core.Change>, acks: Vec<str>
 priv struct Ack { text: str, after: u64 }
 
 /// Failures that look the same. `first` is the first state that failed this way.
-@derive(Clone) priv struct Bug { verdict: bleed_recipe.Verdict, empty: Vec<str>, log: Vec<str>, first: u64, count: u64 }
+priv struct Bug { verdict: bleed_recipe.Verdict, empty: Vec<str>, log: Vec<str>, first: u64, count: u64 }
 
 /// Tests an app. Returns whether it has a bug.
 pub fn run(folder: str, out: str, system: str) -> bool
